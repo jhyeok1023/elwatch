@@ -85,6 +85,24 @@ func TestLoadInvalid(t *testing.T) {
 	}
 }
 
+func TestLoadPathErrorHidesValue(t *testing.T) {
+	const url = "https://discord.com/api/webhooks/1/secret-token"
+	for _, name := range []string{"ELWATCH_DISCORD_WEBHOOK_FILE", "ELWATCH_STATE_DIR", "ELWATCH_SSH_EXES"} {
+		t.Run(name, func(t *testing.T) {
+			_, err := Load(env(map[string]string{name: url}))
+			if err == nil {
+				t.Fatal("Load succeeded, want error")
+			}
+			if strings.Contains(err.Error(), "secret-token") {
+				t.Errorf("error leaks value: %v", err)
+			}
+			if !strings.Contains(err.Error(), name) {
+				t.Errorf("error %q does not name %s", err, name)
+			}
+		})
+	}
+}
+
 func TestReadWebhookURL(t *testing.T) {
 	dir := t.TempDir()
 	write := func(name, content string) string {

@@ -153,12 +153,14 @@ func levelVar(getenv func(string) string, name string) (slog.Level, error) {
 	}
 }
 
+// checkPath reports why p is not a usable path. The error omits p because a
+// secret may have been set in place of a path.
 func checkPath(p string) error {
 	if hasControl(p) {
 		return errors.New("path contains control characters")
 	}
 	if !filepath.IsAbs(p) {
-		return fmt.Errorf("path %q is not absolute", p)
+		return errors.New("path is not absolute")
 	}
 	return nil
 }

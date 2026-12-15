@@ -36,6 +36,10 @@ func TestNewValidation(t *testing.T) {
 		{"no scheme", "discord.com/api/webhooks/1/x", true},
 		{"empty", "", true},
 		{"bad url", "https://disc\x7ford.com/secret-token", true},
+		{"token as port", "https://discord.com:secret-token", true},
+		{"token after port", "https://discord.com:443:secret-token/x", true},
+		{"token after IPv6 host", "https://[::1]secret-token/x", true},
+		{"bad escape", "https://discord.com%zzsecret-token/x", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

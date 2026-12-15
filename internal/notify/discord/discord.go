@@ -107,11 +107,9 @@ func New(webhookURL string, opts ...Option) (*Client, error) {
 
 	u, err := url.Parse(webhookURL)
 	if err != nil {
-		var urlErr *url.Error
-		if errors.As(err, &urlErr) {
-			err = urlErr.Err
-		}
-		return nil, fmt.Errorf("discord: parse webhook URL: %w", err)
+		// The parse error is dropped because even its cause can quote parts of
+		// the URL, such as an invalid port.
+		return nil, errors.New("discord: webhook URL is malformed")
 	}
 	if u.Host == "" || (u.Scheme != "https" && !(c.allowHTTP && u.Scheme == "http")) {
 		return nil, errors.New("discord: webhook URL must be an absolute https URL")
