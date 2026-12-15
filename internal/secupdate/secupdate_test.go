@@ -1,0 +1,313 @@
+package secupdate
+
+import (
+	"errors"
+	"fmt"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jhyeok1023/elwatch/internal/journal"
+)
+
+const (
+	idA = "0123456789abcdef0123456789abcdef"
+	idB = "fedcba9876543210fedcba9876543210"
+)
+
+var t0 = time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
+
+func entry(unit, uid, id, msg string, at time.Time) journal.Entry {
+	f := map[string]string{
+		"_SYSTEMD_UNIT": unit,
+		"_UID":          uid,
+		"MESSAGE":       msg,
+		"_HOSTNAME":     "host1",
+	}
+	if id != "" {
+		f["_SYSTEMD_INVOCATION_ID"] = id
+	}
+	return journal.Entry{Fields: f, Realtime: at}
+}
+
+func good(id, msg string, at time.Time) journal.Entry {
+	return entry("dnf-automatic.service", "0", id, msg, at)
+}
+
+func newCollector(t *testing.T, mod func(*Config)) *Collector {
+	t.Helper()
+	cfg := DefaultConfig()
+	if mod != nil {
+		mod(&cfg)
+	}
+	c, err := NewCollector(cfg)
+	if err != nil {
+		t.Fatalf("NewCollector: %v", err)
+	}
+	return c
+}
+
+// mustAdd adds e as if it were received at its journal timestamp.
+func mustAdd(t *testing.T, c *Collector, e journal.Entry) {
+	t.Helper()
+	c.now = func() time.Time { return e.Realtime }
+	ok, err := c.Add(e)
+	if !ok || err != nil {
+		t.Fatalf("Add = %v, %v; want true, nil", ok, err)
+	}
+}
+
+func TestNewCollectorValidation(t *testing.T) {
+	tests := []struct {
+		name string
+		mod  func(*Config)
+	}{
+		{"no units", func(c *Config) { c.Units = nil }},
+		{"empty unit", func(c *Config) { c.Units = []string{""} }},
+		{"zero idle", func(c *Config) { c.IdleTimeout = 0 }},
+		{"zero lines", func(c *Config) { c.MaxLines = 0 }},
+		{"zero bytes", func(c *Config) { c.MaxBytes = 0 }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			tt.mod(&cfg)
+			if _, err := NewCollector(cfg); err == nil {
+				t.Error("NewCollector succeeded, want error")
+			}
+		})
+	}
+}
+
+func TestInterleavedInvocations(t *testing.T) {
+	c := newCollector(t, nil)
+	mustAdd(t, c, good(idA, "a1", t0))
+	mustAdd(t, c, good(idB, "b1", t0.Add(time.Second)))
+	mustAdd(t, c, good(idA, "a2", t0.Add(2*time.Second)))
+	mustAdd(t, c, good(idB, "b2", t0.Add(3*time.Second)))
+
+	a, ok := c.Flush(idA)
+	if !ok {
+		t.Fatal("Flush(idA) not found")
+	}
+	want := Report{
+		InvocationID: idA,
+		Unit:         "dnf-automatic.service",
+		Host:         "host1",
+		Lines:        []string{"a1", "a2"},
+		Start:        t0,
+		End:          t0.Add(2 * time.Second),
+	}
+	if !reflect.DeepEqual(a, want) {
+		t.Errorf("report A = %+v, want %+v", a, want)
+	}
+	b, _ := c.Flush(idB)
+	if !reflect.DeepEqual(b.Lines, []string{"b1", "b2"}) {
+		t.Errorf("report B lines = %q", b.Lines)
+	}
+}
+
+func TestUntrustedSource(t *testing.T) {
+	unit := "dnf-automatic.service"
+	tests := []struct {
+		name string
+		e    journal.Entry
+	}{
+		{"non-root uid", entry(unit, "1000", idA, "x", t0)},
+		{"missing uid", entry(unit, "", idA, "x", t0)},
+		{"missing invocation id", entry(unit, "0", "", "x", t0)},
+		{"short invocation id", entry(unit, "0", "abc", "x", t0)},
+		{"uppercase invocation id", entry(unit, "0", strings.ToUpper(idA), "x", t0)},
+		{"non-hex invocation id", entry(unit, "0", strings.Repeat("g", 32), "x", t0)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newCollector(t, nil)
+			ok, err := c.Add(tt.e)
+			if ok || !errors.Is(err, ErrUntrustedSource) {
+				t.Errorf("Add = %v, %v; want false, ErrUntrustedSource", ok, err)
+			}
+			if got := c.Expire(t0.Add(time.Hour)); len(got) != 0 {
+				t.Errorf("rejected entry buffered: %+v", got)
+			}
+		})
+	}
+}
+
+func TestInvocationIDReusedAcrossUnits(t *testing.T) {
+	c := newCollector(t, func(c *Config) { c.Units = []string{"a.service", "b.service"} })
+	mustAdd(t, c, entry("a.service", "0", idA, "x", t0))
+	_, err := c.Add(entry("b.service", "0", idA, "y", t0))
+	if !errors.Is(err, ErrUntrustedSource) {
+		t.Errorf("err = %v, want ErrUntrustedSource", err)
+	}
+}
+
+func TestOtherUnitsIgnored(t *testing.T) {
+	c := newCollector(t, nil)
+	for _, e := range []journal.Entry{
+		entry("sshd.service", "0", idA, "x", t0),
+		entry("sshd.service", "1000", "", "x", t0),
+		entry("", "0", idA, "x", t0),
+	} {
+		if ok, err := c.Add(e); ok || err != nil {
+			t.Errorf("Add = %v, %v; want false, nil", ok, err)
+		}
+	}
+}
+
+func TestMissingMessageIgnored(t *testing.T) {
+	c := newCollector(t, nil)
+	e := good(idA, "", t0)
+	delete(e.Fields, "MESSAGE")
+	if ok, err := c.Add(e); ok || err != nil {
+		t.Errorf("Add = %v, %v; want false, nil", ok, err)
+	}
+}
+
+func TestSanitize(t *testing.T) {
+	tests := []struct{ name, in, want string }{
+		{"plain", "hello", "hello"},
+		{"tab kept", "a\tb", "a\tb"},
+		{"newline", "a\nb", "a�b"},
+		{"carriage return", "a\rb", "a�b"},
+		{"escape", "\x1b[31mred", "�[31mred"},
+		{"nul", "a\x00b", "a�b"},
+		{"c1 control", "a\u009bb", "a�b"},
+		{"bidi override", "a‮b", "a�b"},
+		{"invalid utf8", "a\xffb", "a�b"},
+		{"non-ascii kept", "업데이트", "업데이트"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newCollector(t, nil)
+			mustAdd(t, c, good(idA, tt.in, t0))
+			r, _ := c.Flush(idA)
+			if len(r.Lines) != 1 || r.Lines[0] != tt.want {
+				t.Errorf("Lines = %q, want [%q]", r.Lines, tt.want)
+			}
+		})
+	}
+}
+
+func TestTruncation(t *testing.T) {
+	tests := []struct {
+		name      string
+		mod       func(*Config)
+		msgs      []string
+		wantLines []string
+	}{
+		{"within limits", func(c *Config) { c.MaxLines = 2 }, []string{"a", "b"}, []string{"a", "b"}},
+		{"max lines", func(c *Config) { c.MaxLines = 2 }, []string{"a", "b", "c", "d"}, []string{"a", "b"}},
+		{"exact bytes", func(c *Config) { c.MaxBytes = 4 }, []string{"ab", "cd"}, []string{"ab", "cd"}},
+		{"max bytes", func(c *Config) { c.MaxBytes = 4 }, []string{"ab", "cde", "f"}, []string{"ab", "f"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newCollector(t, tt.mod)
+			for i, m := range tt.msgs {
+				mustAdd(t, c, good(idA, m, t0.Add(time.Duration(i)*time.Second)))
+			}
+			r, _ := c.Flush(idA)
+			if !reflect.DeepEqual(r.Lines, tt.wantLines) {
+				t.Errorf("Lines = %q, want %q", r.Lines, tt.wantLines)
+			}
+			wantTrunc := len(tt.wantLines) != len(tt.msgs)
+			if r.Truncated != wantTrunc {
+				t.Errorf("Truncated = %v, want %v", r.Truncated, wantTrunc)
+			}
+			if want := t0.Add(time.Duration(len(tt.msgs)-1) * time.Second); !r.End.Equal(want) {
+				t.Errorf("End = %v, want %v (dropped lines still advance End)", r.End, want)
+			}
+		})
+	}
+}
+
+func TestExpire(t *testing.T) {
+	idle := 30 * time.Second
+	tests := []struct {
+		name string
+		now  time.Time
+		want int
+	}{
+		{"before timeout", t0.Add(idle - time.Nanosecond), 0},
+		{"exactly timeout", t0.Add(idle), 0},
+		{"after timeout", t0.Add(idle + time.Nanosecond), 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newCollector(t, func(c *Config) { c.IdleTimeout = idle })
+			mustAdd(t, c, good(idA, "x", t0))
+			got := c.Expire(tt.now)
+			if len(got) != tt.want {
+				t.Fatalf("Expire returned %d reports, want %d", len(got), tt.want)
+			}
+			_, still := c.Flush(idA)
+			if still == (tt.want == 1) {
+				t.Errorf("after Expire, still buffered = %v", still)
+			}
+		})
+	}
+}
+
+func TestExpireOrderAndSelective(t *testing.T) {
+	c := newCollector(t, nil)
+	mustAdd(t, c, good(idB, "b", t0))
+	mustAdd(t, c, good(idA, "a", t0.Add(time.Second)))
+	fresh := strings.Repeat("c", 32)
+	mustAdd(t, c, good(fresh, "c", t0.Add(time.Minute)))
+
+	got := c.Expire(t0.Add(time.Minute))
+	if len(got) != 2 || got[0].InvocationID != idB || got[1].InvocationID != idA {
+		t.Fatalf("Expire = %+v, want [B A] ordered by Start", got)
+	}
+	if _, ok := c.Flush(fresh); !ok {
+		t.Error("fresh invocation was expired")
+	}
+}
+
+func TestFlushUnknown(t *testing.T) {
+	c := newCollector(t, nil)
+	if r, ok := c.Flush(idA); ok {
+		t.Errorf("Flush = %+v, true; want not found", r)
+	}
+	mustAdd(t, c, good(idA, "x", t0))
+	c.Flush(idA)
+	if _, ok := c.Flush(idA); ok {
+		t.Error("second Flush found removed report")
+	}
+}
+
+func TestInvocationCap(t *testing.T) {
+	c := newCollector(t, nil)
+	id := func(i int) string { return fmt.Sprintf("%032x", i+1) }
+	for i := 0; i < maxInvocations; i++ {
+		mustAdd(t, c, good(id(i), "x", t0))
+	}
+	ok, err := c.Add(good(id(maxInvocations), "x", t0))
+	if ok || !errors.Is(err, ErrTooManyInvocations) {
+		t.Fatalf("Add = %v, %v; want false, ErrTooManyInvocations", ok, err)
+	}
+	mustAdd(t, c, good(id(0), "more", t0))
+	if _, ok := c.Flush(id(1)); !ok {
+		t.Fatal("Flush failed")
+	}
+	mustAdd(t, c, good(id(maxInvocations), "x", t0))
+}
+
+func TestExpireUsesReceiptTime(t *testing.T) {
+	c := newCollector(t, nil)
+	received := t0.Add(24 * time.Hour)
+	c.now = func() time.Time { return received }
+	if ok, err := c.Add(good(idA, "old", t0)); !ok || err != nil {
+		t.Fatalf("Add = %v, %v; want true, nil", ok, err)
+	}
+
+	if got := c.Expire(received.Add(time.Second)); len(got) != 0 {
+		t.Fatalf("Expire right after receipt returned %d reports, want 0", len(got))
+	}
+	if got := c.Expire(received.Add(time.Minute)); len(got) != 1 {
+		t.Fatalf("Expire after idle timeout returned %d reports, want 1", len(got))
+	}
+}
