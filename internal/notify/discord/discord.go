@@ -67,7 +67,8 @@ func (e *RateLimitError) Error() string {
 type Option func(*Client)
 
 // WithHTTPClient sets the HTTP client used for requests. The client should
-// have a Timeout; it must not disable TLS verification.
+// have a Timeout; it must not disable TLS verification. Its CheckRedirect is
+// ignored: the Client never follows redirects.
 func WithHTTPClient(c *http.Client) Option {
 	return func(cl *Client) { cl.httpClient = c }
 }
@@ -97,6 +98,10 @@ func New(webhookURL string, opts ...Option) (*Client, error) {
 	for _, opt := range opts {
 		opt(c)
 	}
+	hc := *c.httpClient
+	hc.CheckRedirect = noRedirect
+	c.httpClient = &hc
+
 	u, err := url.Parse(webhookURL)
 	if err != nil {
 		var urlErr *url.Error
@@ -162,6 +167,12 @@ func (c *Client) Notify(ctx context.Context, m notify.Message) error {
 	default:
 		return &StatusError{StatusCode: resp.StatusCode}
 	}
+}
+
+// noRedirect stops redirects because a 307 or 308 response would make the
+// client resend the alert body to a host other than the configured webhook.
+func noRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
 }
 
 // scrubURL returns the cause of a *url.Error, whose message would otherwise

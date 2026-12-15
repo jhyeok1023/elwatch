@@ -314,3 +314,28 @@ func TestSeverityString(t *testing.T) {
 		}
 	}
 }
+
+func TestNotifyDoesNotFollowRedirect(t *testing.T) {
+	var followed bool
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		followed = true
+	}))
+	defer target.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusPermanentRedirect)
+	}))
+	defer srv.Close()
+
+	followAll := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return nil }}
+	err := newTestClient(t, srv, WithHTTPClient(followAll)).Notify(context.Background(), notify.Message{Title: "t"})
+	var se *StatusError
+	if !errors.As(err, &se) || se.StatusCode != http.StatusPermanentRedirect {
+		t.Fatalf("err = %v, want *StatusError 308", err)
+	}
+	if followed {
+		t.Error("redirect was followed")
+	}
+	if followAll.CheckRedirect == nil {
+		t.Error("caller's http.Client was modified")
+	}
+}
