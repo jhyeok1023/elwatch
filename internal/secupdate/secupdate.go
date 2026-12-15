@@ -1,9 +1,9 @@
 // Package secupdate groups the output of dnf-automatic, as recorded in the
 // systemd journal, into one report per service invocation.
 //
-// The package does not interpret the report body. Callers drive a Collector
-// with journal entries and periodically call Expire to collect runs that have
-// gone quiet.
+// Callers drive a Collector with journal entries and call Ready after each
+// entry and periodically to collect finished runs. ParsePackages extracts the
+// package list from a report.
 package secupdate
 
 import (
@@ -21,13 +21,22 @@ const maxInvocations = 16
 
 const invocationIDLen = 32
 
+const (
+	outputTransport = "stdout"
+	managerScope    = "init.scope"
+	managerComm     = "systemd"
+	// unitSuccessMessageID is systemd's catalog ID for "Deactivated
+	// successfully", logged by PID 1 when a unit finishes without error.
+	unitSuccessMessageID = "7ad2d189f7e94e70a38c781354912448"
+)
+
 // ErrUntrustedSource is returned by Collector.Add for an entry that claims a
 // configured unit but fails journald's trusted-field checks.
 var ErrUntrustedSource = errors.New("secupdate: untrusted journal entry")
 
 // ErrTooManyInvocations is returned by Collector.Add when the entry would
 // start a new invocation while the maximum number are already buffered. The
-// entry is dropped; callers should Expire or Flush and may retry later.
+// entry is dropped; callers should call Ready or Flush and may retry later.
 var ErrTooManyInvocations = errors.New("secupdate: too many concurrent invocations")
 
 // Config configures a Collector.
@@ -35,9 +44,13 @@ type Config struct {
 	// Units lists the systemd unit names whose output is collected.
 	Units []string
 
+	// Comms lists the accepted _COMM values of the units' output.
+	Comms []string
+
 	// IdleTimeout is how long an invocation may go without a new entry before
-	// Expire reports it as finished. It is measured on the collector's clock
-	// from when entries are received, not from their journal timestamps.
+	// Ready reports it as finished. It covers runs whose end systemd did not
+	// report as a success, such as failures. It is measured on the collector's
+	// clock from when entries are received, not from their journal timestamps.
 	IdleTimeout time.Duration
 
 	// MaxLines is the maximum number of lines kept per invocation.
@@ -50,7 +63,8 @@ type Config struct {
 // DefaultConfig returns the default configuration.
 func DefaultConfig() Config {
 	return Config{
-		Units:       []string{"dnf-automatic.service"},
+		Units:       []string{"dnf-automatic-notifyonly.service"},
+		Comms:       []string{"dnf-automatic"},
 		IdleTimeout: 30 * time.Second,
 		MaxLines:    500,
 		MaxBytes:    64 << 10,
@@ -83,12 +97,16 @@ type run struct {
 	report   Report
 	bytes    int
 	lastSeen time.Time
+	finished bool
 }
 
 // NewCollector returns a Collector for cfg, or an error if cfg is invalid.
 func NewCollector(cfg Config) (*Collector, error) {
 	if len(cfg.Units) == 0 {
 		return nil, errors.New("secupdate: no units configured")
+	}
+	if len(cfg.Comms) == 0 {
+		return nil, errors.New("secupdate: no comms configured")
 	}
 	if cfg.IdleTimeout <= 0 {
 		return nil, fmt.Errorf("secupdate: idle timeout must be positive, got %v", cfg.IdleTimeout)
@@ -107,6 +125,7 @@ func NewCollector(cfg Config) (*Collector, error) {
 		units[u] = true
 	}
 	cfg.Units = slices.Clone(cfg.Units)
+	cfg.Comms = slices.Clone(cfg.Comms)
 	return &Collector{
 		cfg:   cfg,
 		units: units,
@@ -120,18 +139,30 @@ func NewCollector(cfg Config) (*Collector, error) {
 //
 // Entries from units that are not configured, and entries without a MESSAGE,
 // are ignored with (false, nil). An entry that names a configured unit but was
-// not written by root or lacks a well-formed invocation ID yields an error
-// wrapping ErrUntrustedSource. Once an invocation reaches MaxLines or MaxBytes
+// not written to stdout by a root process with a configured _COMM, or lacks a
+// well-formed invocation ID, yields an error wrapping ErrUntrustedSource.
+//
+// systemd's own message that a configured unit finished successfully is not a
+// report line: Add returns (false, nil) and marks the run ready. Once an invocation reaches MaxLines or MaxBytes
 // further lines are dropped and its report is marked Truncated; such entries
 // are still accepted. An entry that would start a new invocation beyond the
 // concurrency cap yields ErrTooManyInvocations and is dropped.
 func (c *Collector) Add(e journal.Entry) (bool, error) {
 	unit := e.Fields["_SYSTEMD_UNIT"]
+	if unit == managerScope {
+		return false, c.markFinished(e)
+	}
 	if !c.units[unit] {
 		return false, nil
 	}
 	if uid := e.Fields["_UID"]; uid != "0" {
 		return false, fmt.Errorf("%w: unit %q from _UID %q", ErrUntrustedSource, unit, uid)
+	}
+	if tr := e.Fields["_TRANSPORT"]; tr != outputTransport {
+		return false, fmt.Errorf("%w: unit %q via _TRANSPORT %q", ErrUntrustedSource, unit, tr)
+	}
+	if comm := e.Fields["_COMM"]; !slices.Contains(c.cfg.Comms, comm) {
+		return false, fmt.Errorf("%w: unit %q from _COMM %q", ErrUntrustedSource, unit, comm)
 	}
 	id := e.Fields["_SYSTEMD_INVOCATION_ID"]
 	if !validInvocationID(id) {
@@ -179,6 +210,23 @@ func (c *Collector) Add(e journal.Entry) (bool, error) {
 	return true, nil
 }
 
+// markFinished handles an entry from the service manager and marks the run it
+// reports on as successfully finished. PID 1 names that run in the UNIT and
+// INVOCATION_ID fields.
+func (c *Collector) markFinished(e journal.Entry) error {
+	unit := e.Fields["UNIT"]
+	if !c.units[unit] || e.Fields["MESSAGE_ID"] != unitSuccessMessageID {
+		return nil
+	}
+	if e.Fields["_PID"] != "1" || e.Fields["_UID"] != "0" || e.Fields["_COMM"] != managerComm {
+		return fmt.Errorf("%w: completion of unit %q not from PID 1", ErrUntrustedSource, unit)
+	}
+	if ru, ok := c.runs[e.Fields["INVOCATION_ID"]]; ok && ru.report.Unit == unit {
+		ru.finished = true
+	}
+	return nil
+}
+
 // Flush removes and returns the report for invocationID. The boolean is false
 // if no such invocation is buffered.
 func (c *Collector) Flush(invocationID string) (Report, bool) {
@@ -190,17 +238,18 @@ func (c *Collector) Flush(invocationID string) (Report, bool) {
 	return ru.report, true
 }
 
-// Expire removes and returns the reports whose last entry was received more
-// than IdleTimeout before now, ordered by Start and then InvocationID. A
-// report idle for exactly IdleTimeout is not yet expired.
+// Ready removes and returns the reports of runs that systemd reported as
+// finished, or whose last entry was received more than IdleTimeout before
+// now, ordered by Start and then InvocationID. A report idle for exactly
+// IdleTimeout is not yet ready.
 //
 // Receipt time is used rather than the journal timestamp because a reader
 // catching up on an old journal would otherwise expire runs that are still
 // being read.
-func (c *Collector) Expire(now time.Time) []Report {
+func (c *Collector) Ready(now time.Time) []Report {
 	var out []Report
 	for id, ru := range c.runs {
-		if now.Sub(ru.lastSeen) > c.cfg.IdleTimeout {
+		if ru.finished || now.Sub(ru.lastSeen) > c.cfg.IdleTimeout {
 			out = append(out, ru.report)
 			delete(c.runs, id)
 		}

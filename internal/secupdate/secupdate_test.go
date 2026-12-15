@@ -22,6 +22,8 @@ func entry(unit, uid, id, msg string, at time.Time) journal.Entry {
 	f := map[string]string{
 		"_SYSTEMD_UNIT": unit,
 		"_UID":          uid,
+		"_COMM":         "dnf-automatic",
+		"_TRANSPORT":    "stdout",
 		"MESSAGE":       msg,
 		"_HOSTNAME":     "host1",
 	}
@@ -32,7 +34,31 @@ func entry(unit, uid, id, msg string, at time.Time) journal.Entry {
 }
 
 func good(id, msg string, at time.Time) journal.Entry {
-	return entry("dnf-automatic.service", "0", id, msg, at)
+	return entry("dnf-automatic-notifyonly.service", "0", id, msg, at)
+}
+
+func with(e journal.Entry, key, value string) journal.Entry {
+	fields := make(map[string]string, len(e.Fields))
+	for k, v := range e.Fields {
+		fields[k] = v
+	}
+	fields[key] = value
+	e.Fields = fields
+	return e
+}
+
+// finished returns PID 1's "Deactivated successfully" entry for an invocation.
+func finished(unit, id string, at time.Time) journal.Entry {
+	return journal.Entry{Fields: map[string]string{
+		"_SYSTEMD_UNIT": "init.scope",
+		"_PID":          "1",
+		"_UID":          "0",
+		"_COMM":         "systemd",
+		"UNIT":          unit,
+		"INVOCATION_ID": id,
+		"MESSAGE_ID":    "7ad2d189f7e94e70a38c781354912448",
+		"MESSAGE":       unit + ": Deactivated successfully.",
+	}, Realtime: at}
 }
 
 func newCollector(t *testing.T, mod func(*Config)) *Collector {
@@ -93,7 +119,7 @@ func TestInterleavedInvocations(t *testing.T) {
 	}
 	want := Report{
 		InvocationID: idA,
-		Unit:         "dnf-automatic.service",
+		Unit:         "dnf-automatic-notifyonly.service",
 		Host:         "host1",
 		Lines:        []string{"a1", "a2"},
 		Start:        t0,
@@ -109,7 +135,7 @@ func TestInterleavedInvocations(t *testing.T) {
 }
 
 func TestUntrustedSource(t *testing.T) {
-	unit := "dnf-automatic.service"
+	unit := "dnf-automatic-notifyonly.service"
 	tests := []struct {
 		name string
 		e    journal.Entry
@@ -120,6 +146,8 @@ func TestUntrustedSource(t *testing.T) {
 		{"short invocation id", entry(unit, "0", "abc", "x", t0)},
 		{"uppercase invocation id", entry(unit, "0", strings.ToUpper(idA), "x", t0)},
 		{"non-hex invocation id", entry(unit, "0", strings.Repeat("g", 32), "x", t0)},
+		{"other comm", with(entry(unit, "0", idA, "x", t0), "_COMM", "python3")},
+		{"syslog transport", with(entry(unit, "0", idA, "x", t0), "_TRANSPORT", "syslog")},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -128,7 +156,7 @@ func TestUntrustedSource(t *testing.T) {
 			if ok || !errors.Is(err, ErrUntrustedSource) {
 				t.Errorf("Add = %v, %v; want false, ErrUntrustedSource", ok, err)
 			}
-			if got := c.Expire(t0.Add(time.Hour)); len(got) != 0 {
+			if got := c.Ready(t0.Add(time.Hour)); len(got) != 0 {
 				t.Errorf("rejected entry buffered: %+v", got)
 			}
 		})
@@ -224,7 +252,7 @@ func TestTruncation(t *testing.T) {
 	}
 }
 
-func TestExpire(t *testing.T) {
+func TestReady(t *testing.T) {
 	idle := 30 * time.Second
 	tests := []struct {
 		name string
@@ -239,28 +267,28 @@ func TestExpire(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			c := newCollector(t, func(c *Config) { c.IdleTimeout = idle })
 			mustAdd(t, c, good(idA, "x", t0))
-			got := c.Expire(tt.now)
+			got := c.Ready(tt.now)
 			if len(got) != tt.want {
-				t.Fatalf("Expire returned %d reports, want %d", len(got), tt.want)
+				t.Fatalf("Ready returned %d reports, want %d", len(got), tt.want)
 			}
 			_, still := c.Flush(idA)
 			if still == (tt.want == 1) {
-				t.Errorf("after Expire, still buffered = %v", still)
+				t.Errorf("after Ready, still buffered = %v", still)
 			}
 		})
 	}
 }
 
-func TestExpireOrderAndSelective(t *testing.T) {
+func TestReadyOrderAndSelective(t *testing.T) {
 	c := newCollector(t, nil)
 	mustAdd(t, c, good(idB, "b", t0))
 	mustAdd(t, c, good(idA, "a", t0.Add(time.Second)))
 	fresh := strings.Repeat("c", 32)
 	mustAdd(t, c, good(fresh, "c", t0.Add(time.Minute)))
 
-	got := c.Expire(t0.Add(time.Minute))
+	got := c.Ready(t0.Add(time.Minute))
 	if len(got) != 2 || got[0].InvocationID != idB || got[1].InvocationID != idA {
-		t.Fatalf("Expire = %+v, want [B A] ordered by Start", got)
+		t.Fatalf("Ready = %+v, want [B A] ordered by Start", got)
 	}
 	if _, ok := c.Flush(fresh); !ok {
 		t.Error("fresh invocation was expired")
@@ -296,7 +324,7 @@ func TestInvocationCap(t *testing.T) {
 	mustAdd(t, c, good(id(maxInvocations), "x", t0))
 }
 
-func TestExpireUsesReceiptTime(t *testing.T) {
+func TestReadyUsesReceiptTime(t *testing.T) {
 	c := newCollector(t, nil)
 	received := t0.Add(24 * time.Hour)
 	c.now = func() time.Time { return received }
@@ -304,10 +332,54 @@ func TestExpireUsesReceiptTime(t *testing.T) {
 		t.Fatalf("Add = %v, %v; want true, nil", ok, err)
 	}
 
-	if got := c.Expire(received.Add(time.Second)); len(got) != 0 {
-		t.Fatalf("Expire right after receipt returned %d reports, want 0", len(got))
+	if got := c.Ready(received.Add(time.Second)); len(got) != 0 {
+		t.Fatalf("Ready right after receipt returned %d reports, want 0", len(got))
 	}
-	if got := c.Expire(received.Add(time.Minute)); len(got) != 1 {
-		t.Fatalf("Expire after idle timeout returned %d reports, want 1", len(got))
+	if got := c.Ready(received.Add(time.Minute)); len(got) != 1 {
+		t.Fatalf("Ready after idle timeout returned %d reports, want 1", len(got))
+	}
+}
+
+func TestReadyOnSuccessMessage(t *testing.T) {
+	const unit = "dnf-automatic-notifyonly.service"
+	c := newCollector(t, nil)
+	mustAdd(t, c, good(idA, "a", t0))
+	mustAdd(t, c, good(idB, "b", t0))
+
+	if ok, err := c.Add(finished(unit, idA, t0)); ok || err != nil {
+		t.Fatalf("Add(finished) = %v, %v; want false, nil", ok, err)
+	}
+	got := c.Ready(t0)
+	if len(got) != 1 || got[0].InvocationID != idA {
+		t.Fatalf("Ready = %+v, want only invocation A", got)
+	}
+}
+
+func TestSuccessMessageChecks(t *testing.T) {
+	const unit = "dnf-automatic-notifyonly.service"
+	tests := []struct {
+		name    string
+		e       journal.Entry
+		wantErr error
+	}{
+		{"not pid 1", with(finished(unit, idA, t0), "_PID", "4242"), ErrUntrustedSource},
+		{"not root", with(finished(unit, idA, t0), "_UID", "1000"), ErrUntrustedSource},
+		{"not systemd", with(finished(unit, idA, t0), "_COMM", "bash"), ErrUntrustedSource},
+		{"other unit", finished("sshd.service", idA, t0), nil},
+		{"other message", with(finished(unit, idA, t0), "MESSAGE_ID", "39f53479d3a045ac8e11786248231fbf"), nil},
+		{"other invocation", finished(unit, idB, t0), nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newCollector(t, nil)
+			mustAdd(t, c, good(idA, "a", t0))
+			ok, err := c.Add(tt.e)
+			if ok || !errors.Is(err, tt.wantErr) || (tt.wantErr == nil && err != nil) {
+				t.Fatalf("Add = %v, %v; want false, %v", ok, err, tt.wantErr)
+			}
+			if got := c.Ready(t0); len(got) != 0 {
+				t.Errorf("Ready = %+v, want none", got)
+			}
+		})
 	}
 }
