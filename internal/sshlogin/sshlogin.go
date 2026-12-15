@@ -33,6 +33,8 @@ var acceptedRE = regexp.MustCompile(
 
 var userRE = regexp.MustCompile(`\A[A-Za-z0-9._-]{1,31}\$?\z`)
 
+var hostRE = regexp.MustCompile(`\A[A-Za-z0-9]([A-Za-z0-9.-]{0,252})\z`)
+
 var allowedMethods = []string{
 	"publickey",
 	"password",
@@ -42,6 +44,8 @@ var allowedMethods = []string{
 }
 
 // Event is a successful SSH login.
+//
+// Host is the journal's _HOSTNAME, or empty if it is not a plain hostname.
 type Event struct {
 	User   string
 	Method string
@@ -123,8 +127,18 @@ func (p *Parser) Parse(e journal.Entry) (Event, bool, error) {
 		Addr:   addr,
 		Port:   uint16(port),
 		Time:   e.Realtime,
-		Host:   e.Fields["_HOSTNAME"],
+		Host:   validHost(e.Fields["_HOSTNAME"]),
 	}, true, nil
+}
+
+// validHost returns h if it is a plain hostname and "" otherwise. An odd
+// hostname does not reject the event because the login itself is verified
+// and must still be reported.
+func validHost(h string) string {
+	if !hostRE.MatchString(h) {
+		return ""
+	}
+	return h
 }
 
 func (p *Parser) checkSource(e journal.Entry) error {

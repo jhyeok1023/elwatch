@@ -228,3 +228,29 @@ func TestParseCustomConfig(t *testing.T) {
 		t.Errorf("User = %q, want alice", got.User)
 	}
 }
+
+func TestParseHost(t *testing.T) {
+	p := NewParser(DefaultConfig())
+	msg := "Accepted publickey for alice from 192.0.2.1 port 52222 ssh2"
+	tests := []struct {
+		name, host, want string
+	}{
+		{"plain", "web01", "web01"},
+		{"fqdn", "web01.example.com", "web01.example.com"},
+		{"markdown", "web*01", ""},
+		{"newline", "web01\n@everyone", ""},
+		{"leading dash", "-web01", ""},
+		{"too long", strings.Repeat("a", 254), ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ev, ok, err := p.Parse(with(entry(msg), "_HOSTNAME", tt.host))
+			if !ok || err != nil {
+				t.Fatalf("Parse = %v, %v; want ok", ok, err)
+			}
+			if ev.Host != tt.want {
+				t.Errorf("Host = %q, want %q", ev.Host, tt.want)
+			}
+		})
+	}
+}
