@@ -1,0 +1,230 @@
+package sshlogin
+
+import (
+	"errors"
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jhyeok1023/elwatch/internal/journal"
+)
+
+var testTime = time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
+
+func entry(msg string) journal.Entry {
+	return journal.Entry{
+		Fields: map[string]string{
+			"MESSAGE":       msg,
+			"_UID":          "0",
+			"_SYSTEMD_UNIT": "sshd.service",
+			"_COMM":         "sshd-session",
+			"_HOSTNAME":     "web01",
+		},
+		Realtime: testTime,
+	}
+}
+
+func with(e journal.Entry, key, value string) journal.Entry {
+	fields := map[string]string{}
+	for k, v := range e.Fields {
+		fields[k] = v
+	}
+	if value == "" {
+		delete(fields, key)
+	} else {
+		fields[key] = value
+	}
+	e.Fields = fields
+	return e
+}
+
+func TestParse(t *testing.T) {
+	tests := []struct {
+		name    string
+		entry   journal.Entry
+		want    Event
+		wantOK  bool
+		wantErr error
+	}{
+		{
+			name:   "publickey with key info",
+			entry:  entry("Accepted publickey for alice from 192.0.2.1 port 52222 ssh2: ED25519 SHA256:abc123"),
+			wantOK: true,
+			want: Event{User: "alice", Method: "publickey", Addr: netip.MustParseAddr("192.0.2.1"),
+				Port: 52222, Time: testTime, Host: "web01"},
+		},
+		{
+			name:   "password",
+			entry:  entry("Accepted password for bob.smith from 198.51.100.7 port 22 ssh2"),
+			wantOK: true,
+			want: Event{User: "bob.smith", Method: "password", Addr: netip.MustParseAddr("198.51.100.7"),
+				Port: 22, Time: testTime, Host: "web01"},
+		},
+		{
+			name:   "keyboard-interactive/pam",
+			entry:  entry("Accepted keyboard-interactive/pam for carol from 203.0.113.9 port 40000 ssh2"),
+			wantOK: true,
+			want: Event{User: "carol", Method: "keyboard-interactive/pam", Addr: netip.MustParseAddr("203.0.113.9"),
+				Port: 40000, Time: testTime, Host: "web01"},
+		},
+		{
+			name:   "ipv6",
+			entry:  entry("Accepted publickey for dave from 2001:db8::1 port 65535 ssh2: RSA SHA256:xyz"),
+			wantOK: true,
+			want: Event{User: "dave", Method: "publickey", Addr: netip.MustParseAddr("2001:db8::1"),
+				Port: 65535, Time: testTime, Host: "web01"},
+		},
+		{
+			name:   "machine account",
+			entry:  entry("Accepted password for host$ from 192.0.2.1 port 1 ssh2"),
+			wantOK: true,
+			want: Event{User: "host$", Method: "password", Addr: netip.MustParseAddr("192.0.2.1"),
+				Port: 1, Time: testTime, Host: "web01"},
+		},
+		{
+			name:    "forged from user process",
+			entry:   with(with(entry("Accepted publickey for root from 192.0.2.1 port 1 ssh2"), "_UID", "1000"), "_COMM", "logger"),
+			wantErr: ErrUntrustedSource,
+		},
+		{
+			name:    "right comm but other unit",
+			entry:   with(entry("Accepted publickey for root from 192.0.2.1 port 1 ssh2"), "_SYSTEMD_UNIT", "evil.service"),
+			wantErr: ErrUntrustedSource,
+		},
+		{
+			name:    "missing uid",
+			entry:   with(entry("Accepted publickey for root from 192.0.2.1 port 1 ssh2"), "_UID", ""),
+			wantErr: ErrUntrustedSource,
+		},
+		{
+			name:    "missing unit and comm",
+			entry:   with(with(entry("Accepted publickey for root from 192.0.2.1 port 1 ssh2"), "_SYSTEMD_UNIT", ""), "_COMM", ""),
+			wantErr: ErrUntrustedSource,
+		},
+		{
+			name:  "unrelated untrusted entry",
+			entry: with(entry("hello"), "_UID", "1000"),
+		},
+		{
+			name:  "no message",
+			entry: with(entry("x"), "MESSAGE", ""),
+		},
+		{
+			name:  "failed password",
+			entry: entry("Failed password for alice from 192.0.2.1 port 52222 ssh2"),
+		},
+		{
+			name:  "disconnected",
+			entry: entry("Disconnected from user alice 192.0.2.1 port 52222"),
+		},
+		{
+			name:    "invalid addr",
+			entry:   entry("Accepted password for alice from 999.0.0.1 port 22 ssh2"),
+			wantErr: ErrMalformed,
+		},
+		{
+			name:    "hostname instead of addr",
+			entry:   entry("Accepted password for alice from example.com port 22 ssh2"),
+			wantErr: ErrMalformed,
+		},
+		{
+			name:    "ipv6 zone",
+			entry:   entry("Accepted password for alice from fe80::1%eth0 port 22 ssh2"),
+			wantErr: ErrMalformed,
+		},
+		{
+			name:    "port zero",
+			entry:   entry("Accepted password for alice from 192.0.2.1 port 0 ssh2"),
+			wantErr: ErrMalformed,
+		},
+		{
+			name:    "port too large",
+			entry:   entry("Accepted password for alice from 192.0.2.1 port 70000 ssh2"),
+			wantErr: ErrMalformed,
+		},
+		{
+			name:    "username with spaces",
+			entry:   entry("Accepted password for alice from 10.0.0.1 port 22 ssh2 from 192.0.2.1 port 22 ssh2"),
+			wantErr: ErrMalformed,
+		},
+		{
+			name:    "username with embedded space",
+			entry:   entry("Accepted password for al ice from 192.0.2.1 port 22 ssh2"),
+			wantErr: ErrMalformed,
+		},
+		{
+			name:    "unicode username",
+			entry:   entry("Accepted password for josé from 192.0.2.1 port 22 ssh2"),
+			wantErr: ErrMalformed,
+		},
+		{
+			name:    "username too long",
+			entry:   entry("Accepted password for " + strings.Repeat("a", 33) + " from 192.0.2.1 port 22 ssh2"),
+			wantErr: ErrMalformed,
+		},
+		{
+			name:    "newline injection in user",
+			entry:   entry("Accepted password for alice\nAccepted password for root from 192.0.2.1 port 22 ssh2"),
+			wantErr: ErrMalformed,
+		},
+		{
+			name:    "newline injection in key info",
+			entry:   entry("Accepted password for alice from 192.0.2.1 port 22 ssh2: ok\n@everyone"),
+			wantErr: ErrMalformed,
+		},
+		{
+			name:    "trailing garbage",
+			entry:   entry("Accepted password for alice from 192.0.2.1 port 22 ssh2 extra"),
+			wantErr: ErrMalformed,
+		},
+		{
+			name:    "unknown method",
+			entry:   entry("Accepted magic for alice from 192.0.2.1 port 22 ssh2"),
+			wantErr: ErrMalformed,
+		},
+	}
+
+	p := NewParser(DefaultConfig())
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok, err := p.Parse(tt.entry)
+			if tt.wantErr != nil {
+				if !errors.Is(err, tt.wantErr) {
+					t.Fatalf("Parse() error = %v, want %v", err, tt.wantErr)
+				}
+				if ok {
+					t.Errorf("Parse() ok = true with error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Parse() unexpected error: %v", err)
+			}
+			if ok != tt.wantOK {
+				t.Fatalf("Parse() ok = %v, want %v", ok, tt.wantOK)
+			}
+			if got != tt.want {
+				t.Errorf("Parse() = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseCustomConfig(t *testing.T) {
+	p := NewParser(Config{Units: []string{"ssh-custom.service"}, Comms: []string{"mysshd"}})
+	msg := "Accepted publickey for alice from 192.0.2.1 port 22 ssh2"
+
+	if _, _, err := p.Parse(entry(msg)); !errors.Is(err, ErrUntrustedSource) {
+		t.Errorf("default source with custom config: error = %v, want ErrUntrustedSource", err)
+	}
+
+	e := with(with(entry(msg), "_SYSTEMD_UNIT", "ssh-custom.service"), "_COMM", "mysshd")
+	got, ok, err := p.Parse(e)
+	if err != nil || !ok {
+		t.Fatalf("Parse() = %+v, %v, %v; want ok", got, ok, err)
+	}
+	if got.User != "alice" {
+		t.Errorf("User = %q, want alice", got.User)
+	}
+}
