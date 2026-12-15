@@ -1,4 +1,4 @@
-# SnowWatch
+# ELWatch
 
 RHEL 계열 서버용 보안 알림 에이전트
 
