@@ -72,6 +72,7 @@ sudo podman build -f deploy/Containerfile -t localhost/elwatch:latest .
 ```
 
 - 빌드 스테이지: `ubi10/ubi:10.3` + Go 1.27.5 (공식 tarball, sha256 고정 검증). cgo가 필요해 gcc, glibc-devel, systemd-devel(`sd-journal.h`)을 설치한다.
+- 라이선스 스테이지: `go-licenses`로 바이너리에 링크되는 의존성의 LICENSE와 NOTICE를 모아 런타임 이미지의 `/licenses/third_party`에 넣는다. `go-licenses`가 다루지 않는 Go 표준 라이브러리의 LICENSE는 따로 복사한다. 허용되지 않거나 식별되지 않는 라이선스가 있으면 빌드가 실패한다.
 - 런타임 스테이지: `ubi10/ubi-minimal:10.3` + `systemd-libs`(sdjournal이 `libsystemd.so.0`을 로드), `ca-certificates`.
 - 두 베이스 이미지의 태그는 같은 마이너(10.3)로 맞춘다. 올릴 때는 함께 올린다.
 
