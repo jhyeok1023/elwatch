@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -199,6 +201,137 @@ func TestBuildPayloadEmptyField(t *testing.T) {
 	f := buildPayload(notify.Message{Fields: []notify.Field{{}}}).Embeds[0].Fields[0]
 	if f.Name == "" || f.Value == "" {
 		t.Errorf("empty field not replaced: %+v", f)
+	}
+}
+
+func TestBuildPayloadFieldLayout(t *testing.T) {
+	got := buildPayload(notify.Message{Fields: []notify.Field{
+		{Name: "Host", Value: "web_1", Short: true},
+		{Name: "Addr", Value: "[2001:db8::1]:22", Literal: true},
+		{Name: "Blank", Value: " ", Literal: true},
+	}}).Embeds[0].Fields
+	want := []field{
+		{Name: "Host", Value: `web\_1`, Inline: true},
+		{Name: "Addr", Value: "`[2001:db8::1]:22`"},
+		{Name: "Blank", Value: "\u200b"},
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("fields = %+v, want %+v", got, want)
+	}
+}
+
+func TestBuildPayloadSections(t *testing.T) {
+	m := notify.Message{Sections: []notify.Section{
+		{Title: "Installing", Items: []notify.Item{{Name: "kernel", Value: "6.12.0-1", Note: "x86_64"}}},
+		{Title: "Upgrading", Items: []notify.Item{{Name: "a"}, {Name: "b_c", Value: "2~rc1"}}},
+	}}
+	want := "**Installing** (1)\n• **kernel** `6.12.0-1` x86\\_64\n\n" +
+		"**Upgrading** (2)\n• **a**\n• **b\\_c** `2~rc1`"
+	if got := buildPayload(m).Embeds[0].Description; got != want {
+		t.Errorf("description = %q, want %q", got, want)
+	}
+
+	m.Body = "intro"
+	if got := buildPayload(m).Embeds[0].Description; got != "intro\n\n"+want {
+		t.Errorf("description with body = %q", got)
+	}
+}
+
+func TestRenderSectionsOmitsWholeItems(t *testing.T) {
+	const items = 30
+	sections := make([]notify.Section, 2)
+	for i := range items {
+		s := &sections[i%2]
+		s.Title = fmt.Sprintf("S%d", i%2)
+		s.Items = append(s.Items, notify.Item{Name: fmt.Sprintf("pkg%d", i), Value: "1.0", Note: "noarch"})
+	}
+	full := renderSections(sections, maxDescription)
+	if strings.Contains(full, ellipsis) || strings.Count(full, "•") != items {
+		t.Fatalf("full rendering = %q", full)
+	}
+	for limit := range runeLen(full) + 1 {
+		got := renderSections(sections, limit)
+		if runeLen(got) > limit {
+			t.Fatalf("limit %d: length %d", limit, runeLen(got))
+		}
+		if limit == runeLen(full) {
+			if got != full {
+				t.Errorf("exact limit: got %q", got)
+			}
+			continue
+		}
+		if got == "" {
+			continue
+		}
+		shown := strings.Count(got, "•")
+		if want := fmt.Sprintf("… +%d", items-shown); !strings.HasSuffix(got, want) {
+			t.Fatalf("limit %d: %q does not end with %q", limit, got, want)
+		}
+		if strings.Count(got, "noarch") != shown {
+			t.Fatalf("limit %d: partial item in %q", limit, got)
+		}
+	}
+}
+
+func TestBuildPayloadManyPackagesKeepsFields(t *testing.T) {
+	var items []notify.Item
+	for i := range 500 {
+		items = append(items, notify.Item{Name: fmt.Sprintf("package-%d", i), Value: "6.12.0-264.25.1.el10_3", Note: "x86_64"})
+	}
+	e := buildPayload(notify.Message{
+		Title:    "updates",
+		Fields:   []notify.Field{{Name: "Host", Value: "odyssey"}},
+		Sections: []notify.Section{{Title: "Upgrading", Items: items}},
+	}).Embeds[0]
+	if len(e.Fields) != 1 || e.Fields[0].Value != "odyssey" {
+		t.Errorf("fields = %+v", e.Fields)
+	}
+	if n := runeLen(e.Description); n == 0 || n > maxDescription {
+		t.Errorf("description = %d characters", n)
+	}
+}
+
+func TestBuildPayloadPreformatted(t *testing.T) {
+	tests := []struct{ name, body, want string }{
+		{"keeps alignment", "a   b\nc_d e", "```\na   b\nc_d e\n```"},
+		{"cannot close block", "```\n@everyone [x](http://e)", "```\n'''\n@\u200beveryone [x](http://e)\n```"},
+		{"blank", " \n", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := buildPayload(notify.Message{Body: tt.body, Preformatted: true}).Embeds[0].Description
+			if got != tt.want {
+				t.Errorf("description = %q, want %q", got, tt.want)
+			}
+		})
+	}
+
+	got := buildPayload(notify.Message{Body: strings.Repeat("z", 10000), Preformatted: true}).Embeds[0].Description
+	if runeLen(got) != maxDescription || !strings.HasSuffix(got, ellipsis+codeFenceClose) {
+		t.Errorf("long body: %d characters, ends with %q", runeLen(got), got[len(got)-10:])
+	}
+}
+
+func TestCodeSpan(t *testing.T) {
+	tests := []struct {
+		name  string
+		in    string
+		limit int
+		want  string
+	}{
+		{"plain", "1.0~rc1-2", 20, "`1.0~rc1-2`"},
+		{"cannot close span", "a` **b** `c", 20, "`a' **b** 'c`"},
+		{"single line", "a\r\nb", 20, "`a  b`"},
+		{"mention", "<@123>", 20, "`<@\u200b123>`"},
+		{"truncated", "abcdefgh", 6, "`abc…`"},
+		{"blank", " \n", 20, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := codeSpan(tt.in, tt.limit); got != tt.want {
+				t.Errorf("codeSpan(%q, %d) = %q, want %q", tt.in, tt.limit, got, tt.want)
+			}
+		})
 	}
 }
 
