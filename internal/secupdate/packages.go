@@ -4,11 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 )
 
-// ErrUnexpectedFormat is returned by ParsePackages when report lines that
-// announce updates do not form the expected dnf transaction table.
+// ErrUnexpectedFormat is returned by ParsePackages when report lines neither
+// contain the expected dnf transaction table nor are known to mean that there
+// are no updates.
 var ErrUnexpectedFormat = errors.New("secupdate: unexpected dnf output format")
 
 const (
@@ -23,6 +25,18 @@ var (
 	repoRE    = regexp.MustCompile(`\A[A-Za-z0-9._:@-]+\z`)
 )
 
+// harmlessLineREs match the lines dnf-automatic 4.20 prints on EL10 in runs
+// that find no security updates. Date formats differ between English locales.
+var harmlessLineREs = []*regexp.Regexp{
+	regexp.MustCompile(`\A\s*\z`),
+	regexp.MustCompile(`\ALast metadata expiration check: (?:[0-9]+ days?, )?[0-9]+:[0-9]{2}:[0-9]{2} ago(?: on [A-Za-z0-9 :.,+/-]+)?\.\z`),
+	regexp.MustCompile(`\ANo security updates needed, but (?:1 update|[0-9]+ updates) available\z`),
+	regexp.MustCompile(`\AWaiting for process with pid [0-9]+ to finish\.\z`),
+	regexp.MustCompile(`\AFailed to set locale, defaulting to C(?:\.UTF-8)?\z`),
+	// Printed on every run by the subscription-manager plugin on RHEL.
+	regexp.MustCompile(`\AUpdating Subscription Management repositories\.\z`),
+}
+
 // Package is one row of the dnf transaction table in a report.
 type Package struct {
 	// Section is the table heading the row appears under, such as
@@ -35,10 +49,12 @@ type Package struct {
 }
 
 // ParsePackages extracts the packages from the dnf transaction table in the
-// lines of a Report. It returns no packages and no error if the lines do not
-// announce available updates. It returns an error wrapping
-// ErrUnexpectedFormat if they do but the table cannot be parsed, in which case
-// callers should fall back to the raw lines.
+// lines of a Report. It returns no packages and no error only if every line is
+// known to be printed by a run without updates. It returns an error wrapping
+// ErrUnexpectedFormat if the table cannot be parsed, or if there is no English
+// "updates are available" header and any line is not recognized, such as
+// translated output or a dnf error. Callers should then fall back to the raw
+// lines.
 func ParsePackages(lines []string) ([]Package, error) {
 	start := -1
 	for i, l := range lines {
@@ -48,7 +64,7 @@ func ParsePackages(lines []string) ([]Package, error) {
 		}
 	}
 	if start < 0 {
-		return nil, nil
+		return nil, checkHarmless(lines)
 	}
 
 	var (
@@ -93,6 +109,19 @@ func ParsePackages(lines []string) ([]Package, error) {
 		}
 	}
 	return nil, fmt.Errorf("%w: missing %q", ErrUnexpectedFormat, summaryHeading)
+}
+
+// checkHarmless returns an error wrapping ErrUnexpectedFormat for the first
+// line that is not known to be printed by a run without updates. It names the
+// line by number because dnf errors may quote repository URLs with credentials.
+func checkHarmless(lines []string) error {
+	for i, l := range lines {
+		matches := func(re *regexp.Regexp) bool { return re.MatchString(l) }
+		if !slices.ContainsFunc(harmlessLineREs, matches) {
+			return fmt.Errorf("%w: unrecognized line %d of %d", ErrUnexpectedFormat, i+1, len(lines))
+		}
+	}
+	return nil
 }
 
 // parseRow parses the fields of a table row: name, arch, version, repo and

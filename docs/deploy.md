@@ -37,8 +37,19 @@ upgrade_type = security
 emit_via = stdio
 ```
 
+`/etc/systemd/system/dnf-automatic-notifyonly.service.d/locale.conf`:
+
+```ini
+[Service]
+Environment=LC_ALL=C.UTF-8
+UnsetEnvironment=LANGUAGE
+```
+
+에이전트는 dnf-automatic의 영어 출력만 해석하므로 호스트 언어와 관계없이 출력을 영어로 고정한다. `LANGUAGE`가 설정되어 있으면 `LC_ALL`보다 우선하므로 함께 제거한다. 이 설정이 없으면 번역된 출력(예: `LANG=ko_KR.UTF-8`)이 패키지 목록 대신 원문 그대로 "형식 확인 필요" 알림으로 오고, 업데이트가 없는 날에도 올 수 있다.
+
 ```sh
 sudo dnf install -y dnf-automatic
+sudo systemctl daemon-reload
 sudo systemctl enable --now dnf-automatic-notifyonly.timer
 ```
 

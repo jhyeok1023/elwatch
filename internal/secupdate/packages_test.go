@@ -73,11 +73,71 @@ func TestParsePackagesWrappedName(t *testing.T) {
 }
 
 func TestParsePackagesNoUpdates(t *testing.T) {
-	for _, lines := range [][]string{nil, {"Last metadata expiration check: 0:01:00 ago."}} {
-		got, err := ParsePackages(lines)
-		if got != nil || err != nil {
-			t.Errorf("ParsePackages(%q) = %v, %v; want nil, nil", lines, got, err)
-		}
+	tests := []struct {
+		name  string
+		lines []string
+	}{
+		{"no lines", nil},
+		{"blank lines", []string{"", "  "}},
+		{"metadata check without date", []string{"Last metadata expiration check: 0:01:00 ago."}},
+		{"metadata check en_US", []string{rocky10Report[0]}},
+		{"metadata check C", []string{"Last metadata expiration check: 0:00:18 ago on Tue Dec 15 07:59:09 2026."}},
+		{"metadata check days old", []string{"Last metadata expiration check: 1 day, 2:26:44 ago on Tue Dec 15 07:59:09 2026."}},
+		{"one other update", []string{"No security updates needed, but 1 update available"}},
+		{"other updates", []string{"No security updates needed, but 12 updates available"}},
+		{"lock wait", []string{"Waiting for process with pid 278 to finish."}},
+		{"missing locale", []string{"Failed to set locale, defaulting to C.UTF-8"}},
+		{"subscription-manager", []string{"Updating Subscription Management repositories."}},
+		{"all together", []string{
+			"Updating Subscription Management repositories.",
+			"Waiting for process with pid 278 to finish.",
+			rocky10Report[0],
+			"No security updates needed, but 2 updates available",
+			"",
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ParsePackages(tt.lines)
+			if got != nil || err != nil {
+				t.Errorf("ParsePackages(%q) = %v, %v; want nil, nil", tt.lines, got, err)
+			}
+		})
+	}
+}
+
+func TestParsePackagesUnrecognizedWithoutHeader(t *testing.T) {
+	withHeader := func(header string) []string {
+		lines := slices.Clone(rocky10Report)
+		lines[1] = header
+		return lines
+	}
+	const repoError = "Error: Failed to download metadata for repo 'baseos': Cannot download repomd.xml: Cannot download repodata/repomd.xml: All mirrors were tried"
+	tests := []struct {
+		name  string
+		lines []string
+	}{
+		{"korean header", withHeader("다음 최신화가 'odyssey'에서 사용 할 수 있습니다:")},
+		{"korean metadata check", []string{"마지막 메타자료 만료확인(0:00:18 이전): 2026년 12월 15일 (화) 오전 07시 59분 09초."}},
+		{"downloaded header", withHeader("The following updates were downloaded on 'odyssey':")},
+		{"applied header", withHeader("The following updates have been applied on 'odyssey':")},
+		{"repo error", []string{repoError}},
+		{"harmless then unknown", []string{rocky10Report[0], "Ignoring repositories: baseos"}},
+		{"unknown then harmless", []string{repoError, rocky10Report[0]}},
+		{"text after harmless line", []string{"No security updates needed, but 2 updates available, see log"}},
+		{"text before harmless line", []string{"x " + rocky10Report[0]}},
+		{"unregistered system", []string{
+			"Updating Subscription Management repositories.",
+			"Unable to read consumer identity",
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ParsePackages(tt.lines)
+			if got != nil || !errors.Is(err, ErrUnexpectedFormat) {
+				t.Errorf("ParsePackages = %v, %v; want nil, ErrUnexpectedFormat", got, err)
+			}
+		})
 	}
 }
 
