@@ -32,7 +32,7 @@ func (a *Agent) send(ctx context.Context, m notify.Message) {
 		if errors.As(err, &rl) && rl.RetryAfter > 0 {
 			delay = min(rl.RetryAfter, maxBackoff)
 		}
-		a.logger.Warn("send notification failed, retrying", "title", m.Title, "attempt", attempt, "delay", delay, "err", err)
+		a.logger.Warn("send notification failed, retrying", "title", m.Title, "attempt", attempt, "delay", delay.String(), "err", err)
 		if a.sleep(ctx, delay) != nil {
 			return
 		}

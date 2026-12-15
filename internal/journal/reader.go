@@ -23,9 +23,9 @@ type Reader struct {
 }
 
 // Open opens the journal files under dir and restricts the returned entries to
-// those logged by the given systemd units, such as "sshd.service". The
-// returned Reader is positioned at the head of the journal; call Seek before
-// Next.
+// those logged by the given systemd units, such as "sshd.service". It fails if
+// no journal file in dir can be read. The returned Reader is positioned at the
+// head of the journal; call Seek before Next.
 func Open(dir string, units []string) (*Reader, error) {
 	if len(units) == 0 {
 		return nil, errors.New("journal: no units given")
@@ -46,6 +46,17 @@ func Open(dir string, units []string) (*Reader, error) {
 			j.Close()
 			return nil, fmt.Errorf("journal: add match for unit %q: %w", u, err)
 		}
+	}
+	// sd_journal skips files it cannot open or map, so a permission or SELinux
+	// denial would otherwise leave a Reader that silently returns nothing.
+	usage, err := j.GetUsage()
+	if err != nil {
+		j.Close()
+		return nil, fmt.Errorf("journal: get usage of %q: %w", dir, err)
+	}
+	if usage == 0 {
+		j.Close()
+		return nil, fmt.Errorf("journal: no readable journal files in %q", dir)
 	}
 	return &Reader{j: j}, nil
 }

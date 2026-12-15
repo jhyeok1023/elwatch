@@ -232,3 +232,9 @@ func TestNextHonorsCancellation(t *testing.T) {
 		t.Errorf("Next() took %v after cancel", d)
 	}
 }
+
+func TestOpenFailsWithoutReadableFiles(t *testing.T) {
+	if _, err := Open(t.TempDir(), []string{"sshd.service"}); err == nil {
+		t.Fatal("Open() on an empty directory succeeded, want error")
+	}
+}
