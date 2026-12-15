@@ -176,9 +176,7 @@ func TestSeekCursorOfLastEntryYieldsNothing(t *testing.T) {
 	if _, err := r.j.Previous(); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	e, err := r.Next(ctx)
+	e, err := r.entry()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +185,7 @@ func TestSeekCursorOfLastEntryYieldsNothing(t *testing.T) {
 	if err := r2.Seek(e.Cursor); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel = context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
 	if got, err := r2.Next(ctx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("Next() = %v, %v; want deadline exceeded", got, err)
