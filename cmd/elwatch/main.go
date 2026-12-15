@@ -67,20 +67,37 @@ func run() error {
 		return fmt.Errorf("open journal: %w", err)
 	}
 	defer reader.Close()
-	if err := reader.Seek(cursor); err != nil {
+	resumed, err := seek(reader, cursor, logger)
+	if err != nil {
 		return fmt.Errorf("seek journal: %w", err)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 
-	logger.Info("elwatch started", "journal_dir", cfg.JournalDir, "resumed", cursor != "")
+	logger.Info("elwatch started", "journal_dir", cfg.JournalDir, "resumed", resumed)
 	a := agent.New(sshlogin.NewParser(cfg.SSH), collector, reader, store, store, notifier, logger)
 	if err := a.Run(ctx); err != nil {
 		return fmt.Errorf("run agent: %w", err)
 	}
 	logger.Info("elwatch stopped")
 	return nil
+}
+
+type seeker interface {
+	Seek(cursor string) error
+}
+
+// seek positions s after cursor and reports whether reading resumes from it.
+// A cursor the journal rejects is discarded, because failing on it would stop
+// all alerts until someone removed the state file.
+func seek(s seeker, cursor string, logger *slog.Logger) (resumed bool, err error) {
+	err = s.Seek(cursor)
+	if errors.Is(err, journal.ErrInvalidCursor) {
+		logger.Warn("journal cursor is invalid, starting from the end of the journal", "err", err)
+		return false, s.Seek("")
+	}
+	return err == nil && cursor != "", err
 }
 
 func journalUnits(cfg config.Config) []string {

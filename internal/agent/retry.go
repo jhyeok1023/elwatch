@@ -3,17 +3,25 @@ package agent
 import (
 	"context"
 	"errors"
+	"net/http"
 
 	"github.com/jhyeok1023/elwatch/internal/notify"
 	"github.com/jhyeok1023/elwatch/internal/notify/discord"
 )
 
-// send delivers m, retrying with exponential backoff. A message that fails
-// every attempt is logged and dropped so that one bad notification cannot
-// block the journal. Notifiers scrub secrets from their errors, so the error
-// is logged as is. It reports whether m was delivered.
+// send delivers m and reports whether it was delivered. It blocks, retrying
+// with exponential backoff, until m is delivered or ctx is done. The exception
+// is a message rejected maxAttempts times because of its content: it is logged
+// and dropped so that one bad notification cannot block the journal. Notifiers
+// scrub secrets from their errors, so the error is logged as is.
 func (a *Agent) send(ctx context.Context, m notify.Message) bool {
+	// No entries are received while send blocks, so that time must not count
+	// as silence of a buffered dnf run.
+	start := a.now()
+	defer func() { a.updates.ExtendIdle(a.now().Sub(start)) }()
+
 	backoff := initialBackoff
+	rejections := 0
 	for attempt := 1; ; attempt++ {
 		err := a.notifier.Notify(ctx, m)
 		if err == nil {
@@ -22,7 +30,10 @@ func (a *Agent) send(ctx context.Context, m notify.Message) bool {
 		if ctx.Err() != nil {
 			return false
 		}
-		if attempt == maxAttempts {
+		if isMessageRejection(err) {
+			rejections++
+		}
+		if rejections == maxAttempts {
 			a.logger.Error("give up sending notification", "title", m.Title, "attempts", attempt, "err", err)
 			return false
 		}
@@ -38,4 +49,19 @@ func (a *Agent) send(ctx context.Context, m notify.Message) bool {
 		}
 		backoff = min(backoff*2, maxBackoff)
 	}
+}
+
+// isMessageRejection reports whether err means that Discord refused the
+// message itself. Other client errors concern the webhook or the timing of the
+// request, and can succeed later with the same message.
+func isMessageRejection(err error) bool {
+	var se *discord.StatusError
+	if !errors.As(err, &se) {
+		return false
+	}
+	switch se.StatusCode {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusRequestTimeout:
+		return false
+	}
+	return se.StatusCode >= 400 && se.StatusCode < 500
 }

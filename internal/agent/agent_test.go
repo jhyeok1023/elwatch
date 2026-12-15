@@ -371,14 +371,6 @@ func TestSpoofedSSHNotNotified(t *testing.T) {
 	}
 }
 
-func TestMalformedSSHWarns(t *testing.T) {
-	h := newHarness(t, []journal.Entry{sshEntry("c1", "Accepted bogus for root from 192.0.2.7 port 1 ssh2")})
-	h.run(t, func() bool { return len(h.store.Saved()) == 1 })
-	if len(h.notifier.Messages()) != 0 || !strings.Contains(h.logs.String(), "malformed sshd log") {
-		t.Errorf("messages=%v logs=%q", h.notifier.Messages(), h.logs.String())
-	}
-}
-
 func TestSecurityUpdateReport(t *testing.T) {
 	entries := append(dnfRun("d"), dnfFinished("fin"))
 	h := newHarness(t, entries)
@@ -519,10 +511,10 @@ func TestRetryThenSuccess(t *testing.T) {
 	}
 }
 
-func TestRetryGivesUp(t *testing.T) {
+func TestRejectedMessageGivesUp(t *testing.T) {
 	h := newHarness(t, loginEntries())
 	for range 10 {
-		h.notifier.failures = append(h.notifier.failures, errors.New("boom"))
+		h.notifier.failures = append(h.notifier.failures, &discord.StatusError{StatusCode: 400})
 	}
 	h.run(t, func() bool { return len(h.store.Saved()) == 1 })
 

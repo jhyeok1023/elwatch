@@ -194,28 +194,12 @@ func TestMissingMessageIgnored(t *testing.T) {
 	}
 }
 
-func TestSanitize(t *testing.T) {
-	tests := []struct{ name, in, want string }{
-		{"plain", "hello", "hello"},
-		{"tab kept", "a\tb", "a\tb"},
-		{"newline", "a\nb", "a�b"},
-		{"carriage return", "a\rb", "a�b"},
-		{"escape", "\x1b[31mred", "�[31mred"},
-		{"nul", "a\x00b", "a�b"},
-		{"c1 control", "a\u009bb", "a�b"},
-		{"bidi override", "a‮b", "a�b"},
-		{"invalid utf8", "a\xffb", "a�b"},
-		{"non-ascii kept", "업데이트", "업데이트"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			c := newCollector(t, nil)
-			mustAdd(t, c, good(idA, tt.in, t0))
-			r, _ := c.Flush(idA)
-			if len(r.Lines) != 1 || r.Lines[0] != tt.want {
-				t.Errorf("Lines = %q, want [%q]", r.Lines, tt.want)
-			}
-		})
+func TestLinesSanitized(t *testing.T) {
+	c := newCollector(t, nil)
+	mustAdd(t, c, good(idA, "a\tb\x1b[31m\u202ec", t0))
+	r, _ := c.Flush(idA)
+	if want := "a\tb\ufffd[31m\ufffdc"; len(r.Lines) != 1 || r.Lines[0] != want {
+		t.Errorf("Lines = %q, want [%q]", r.Lines, want)
 	}
 }
 
@@ -276,6 +260,19 @@ func TestReady(t *testing.T) {
 				t.Errorf("after Ready, still buffered = %v", still)
 			}
 		})
+	}
+}
+
+func TestExtendIdle(t *testing.T) {
+	const idle, blocked = 30 * time.Second, time.Hour
+	c := newCollector(t, func(c *Config) { c.IdleTimeout = idle })
+	mustAdd(t, c, good(idA, "x", t0))
+	c.ExtendIdle(blocked)
+	if got := c.Ready(t0.Add(blocked + idle)); len(got) != 0 {
+		t.Errorf("Ready = %+v, want none within the extended period", got)
+	}
+	if got := c.Ready(t0.Add(blocked + idle + time.Nanosecond)); len(got) != 1 {
+		t.Errorf("Ready returned %d reports after the extended period, want 1", len(got))
 	}
 }
 

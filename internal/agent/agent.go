@@ -77,8 +77,12 @@ func WithSleep(sleep func(ctx context.Context, d time.Duration) error) Option {
 // processed and no dnf run is buffered, because a buffered run would be lost
 // if the agent restarted from a later cursor. While a run is buffered the
 // cursor stays behind, so a restart re-reads entries that were already
-// notified and may send duplicate notifications. Notifications that fail
-// every attempt are dropped and do not hold the cursor back.
+// notified and may send duplicate notifications.
+//
+// A notification that cannot be delivered is retried until it succeeds or the
+// agent stops, and holds back both the cursor and all later notifications.
+// Only one that the notifier's endpoint keeps rejecting because of its content
+// is dropped, so that it cannot block the journal forever.
 type Agent struct {
 	ssh          *sshlogin.Parser
 	updates      *secupdate.Collector
@@ -201,6 +205,7 @@ func (a *Agent) handleSSH(ctx context.Context, e journal.Entry) {
 		a.logger.Warn("possible spoofed sshd log", "err", err)
 	case err != nil:
 		a.logger.Warn("malformed sshd log", "err", err)
+		a.send(ctx, rawSSHMessage(e))
 	case ok:
 		a.send(ctx, sshMessage(ev))
 	}

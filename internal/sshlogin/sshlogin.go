@@ -133,14 +133,14 @@ func (p *Parser) Parse(e journal.Entry) (Event, bool, error) {
 		Addr:   addr,
 		Port:   uint16(port),
 		Time:   e.Realtime,
-		Host:   validHost(e.Fields["_HOSTNAME"]),
+		Host:   ValidHost(e.Fields["_HOSTNAME"]),
 	}, true, nil
 }
 
-// validHost returns h if it is a plain hostname and "" otherwise. An odd
+// ValidHost returns h if it is a plain hostname and "" otherwise. An odd
 // hostname does not reject the event because the login itself is verified
 // and must still be reported.
-func validHost(h string) string {
+func ValidHost(h string) string {
 	if !hostRE.MatchString(h) {
 		return ""
 	}

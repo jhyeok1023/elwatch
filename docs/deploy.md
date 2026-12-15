@@ -37,8 +37,19 @@ upgrade_type = security
 emit_via = stdio
 ```
 
+`/etc/systemd/system/dnf-automatic-notifyonly.service.d/locale.conf`:
+
+```ini
+[Service]
+Environment=LC_ALL=C.UTF-8
+UnsetEnvironment=LANGUAGE
+```
+
+에이전트는 dnf-automatic의 영어 출력만 해석하므로 호스트 언어와 관계없이 출력을 영어로 고정한다. `LANGUAGE`가 설정되어 있으면 `LC_ALL`보다 우선하므로 함께 제거한다. 이 설정이 없으면 번역된 출력(예: `LANG=ko_KR.UTF-8`)이 패키지 목록 대신 원문 그대로 "형식 확인 필요" 알림으로 오고, 업데이트가 없는 날에도 올 수 있다.
+
 ```sh
 sudo dnf install -y dnf-automatic
+sudo systemctl daemon-reload
 sudo systemctl enable --now dnf-automatic-notifyonly.timer
 ```
 
@@ -97,6 +108,12 @@ sudo /usr/libexec/podman/quadlet -dryrun
 ```sh
 sudo systemctl status elwatch.service
 sudo journalctl -u elwatch.service -f
+```
+
+네트워크나 Discord 장애 중이거나 웹훅이 폐기되면 알림은 버려지지 않고 대기하며, 로그에 `send notification failed, retrying` 경고가 반복된다 (ADR 0009 참고). 장애가 풀리면 밀린 알림을 순서대로 보낸다. 웹훅이 폐기된 경우(상태 코드 401, 403, 404)에는 3장의 방법으로 secret을 교체한 뒤 서비스를 재시작한다.
+
+```sh
+sudo systemctl restart elwatch.service
 ```
 
 ## 6. 설계 메모

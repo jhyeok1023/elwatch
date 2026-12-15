@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/coreos/go-systemd/v22/sdjournal"
 )
 
 const journalRemote = "/usr/lib/systemd/systemd-journal-remote"
@@ -28,12 +30,22 @@ type exportEntry struct {
 // systemd-journal-remote and returns the directory.
 func writeJournal(t *testing.T, entries []exportEntry) string {
 	t.Helper()
+	dir := t.TempDir()
+	writeJournalFile(t, dir, "test.journal", 0, entries)
+	return dir
+}
+
+// writeJournalFile adds a journal file to dir. The entries are numbered from
+// first, which also determines their timestamps.
+func writeJournalFile(t *testing.T, dir, name string, first int, entries []exportEntry) {
+	t.Helper()
 	if _, err := os.Stat(journalRemote); err != nil {
 		t.Skipf("%s not available: %v", journalRemote, err)
 	}
 
 	var in bytes.Buffer
-	for i, e := range entries {
+	for n, e := range entries {
+		i := first + n
 		ts := 1700000000000000 + int64(i)*1000000
 		fmt.Fprintf(&in, "__CURSOR=s=%s;i=%x;b=%s;m=%x;t=%x;x=%x\n", machineID, i+1, bootID, ts, ts, i+1)
 		fmt.Fprintf(&in, "__REALTIME_TIMESTAMP=%d\n__MONOTONIC_TIMESTAMP=%d\n", ts, ts)
@@ -41,15 +53,13 @@ func writeJournal(t *testing.T, entries []exportEntry) string {
 		fmt.Fprintf(&in, "_SYSTEMD_UNIT=%s\nMESSAGE=%s\n\n", e.unit, e.message)
 	}
 
-	dir := t.TempDir()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, journalRemote, "-o", filepath.Join(dir, "test.journal"), "-")
+	cmd := exec.CommandContext(ctx, journalRemote, "-o", filepath.Join(dir, name), "-")
 	cmd.Stdin = &in
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("systemd-journal-remote: %v\n%s", err, out)
 	}
-	return dir
 }
 
 func testEntries() []exportEntry {
@@ -205,15 +215,57 @@ func TestSeekEmptyCursorSkipsExistingEntries(t *testing.T) {
 }
 
 func TestSeekMissingCursorResumesAtFollowingEntry(t *testing.T) {
-	r := openTestReader(t, writeJournal(t, testEntries()))
-	// Same stream as the fixture but with a sequence number and timestamp
-	// that fall between entries i=3 (init.scope) and i=4.
-	ts := 1700000002500000
-	cursor := fmt.Sprintf("s=%s;i=99;b=%s;m=%x;t=%x;x=99", machineID, bootID, ts, ts)
-	if err := r.Seek(cursor); err != nil {
+	tests := []struct {
+		name string
+		ts   int64
+		want string
+	}{
+		{"between entries", 1700000002500000, "m2,m3"},
+		{"before first entry", 1699999999000000, "m0,m1,m2,m3"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := openTestReader(t, writeJournal(t, testEntries()))
+			cursor := fmt.Sprintf("s=%s;i=99;b=%s;m=%x;t=%x;x=99", machineID, bootID, tt.ts, tt.ts)
+			if err := r.Seek(cursor); err != nil {
+				t.Fatal(err)
+			}
+			got := readMessages(t, r, strings.Count(tt.want, ",")+1)
+			if strings.Join(got, ",") != tt.want {
+				t.Errorf("messages = %v, want %s", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSeekEmptyCursorWithoutMatchingEntries(t *testing.T) {
+	dir := writeJournal(t, []exportEntry{{"cron.service", "other"}})
+	r := openTestReader(t, dir)
+	if err := r.Seek(""); err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("resumed after missing cursor with %v", readMessages(t, r, 1))
+	writeJournalFile(t, dir, "later.journal", 1, []exportEntry{{"sshd.service", "new"}})
+	if got := readMessages(t, r, 1); got[0] != "new" {
+		t.Errorf("messages = %v, want [new]", got)
+	}
+}
+
+func TestSeekInvalidCursor(t *testing.T) {
+	j, err := sdjournal.NewJournalFromDir(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &Reader{j: j}
+	t.Cleanup(func() { r.Close() })
+
+	for _, cursor := range []string{"garbage", "s=xyz;i=1", "i=1"} {
+		if err := r.Seek(cursor); !errors.Is(err, ErrInvalidCursor) {
+			t.Errorf("Seek(%q) = %v, want ErrInvalidCursor", cursor, err)
+		}
+	}
+	if err := r.Seek(""); err != nil {
+		t.Errorf("Seek(\"\") after invalid cursor: %v", err)
+	}
 }
 
 func TestNextHonorsCancellation(t *testing.T) {

@@ -2,7 +2,11 @@
 // the event parsers.
 package journal
 
-import "time"
+import (
+	"strings"
+	"time"
+	"unicode"
+)
 
 // Entry is a single systemd journal entry.
 //
@@ -14,4 +18,21 @@ type Entry struct {
 	Fields   map[string]string
 	Realtime time.Time
 	Cursor   string
+}
+
+// Sanitize replaces invalid UTF-8, control characters other than tab, and
+// Unicode format characters (such as bidirectional overrides) with U+FFFD so
+// that journal content cannot inject terminal or layout control into
+// notifications.
+func Sanitize(s string) string {
+	s = strings.ToValidUTF8(s, "�")
+	return strings.Map(func(r rune) rune {
+		if r == '\t' {
+			return r
+		}
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return '�'
+		}
+		return r
+	}, s)
 }
