@@ -194,28 +194,12 @@ func TestMissingMessageIgnored(t *testing.T) {
 	}
 }
 
-func TestSanitize(t *testing.T) {
-	tests := []struct{ name, in, want string }{
-		{"plain", "hello", "hello"},
-		{"tab kept", "a\tb", "a\tb"},
-		{"newline", "a\nb", "a�b"},
-		{"carriage return", "a\rb", "a�b"},
-		{"escape", "\x1b[31mred", "�[31mred"},
-		{"nul", "a\x00b", "a�b"},
-		{"c1 control", "a\u009bb", "a�b"},
-		{"bidi override", "a‮b", "a�b"},
-		{"invalid utf8", "a\xffb", "a�b"},
-		{"non-ascii kept", "업데이트", "업데이트"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			c := newCollector(t, nil)
-			mustAdd(t, c, good(idA, tt.in, t0))
-			r, _ := c.Flush(idA)
-			if len(r.Lines) != 1 || r.Lines[0] != tt.want {
-				t.Errorf("Lines = %q, want [%q]", r.Lines, tt.want)
-			}
-		})
+func TestLinesSanitized(t *testing.T) {
+	c := newCollector(t, nil)
+	mustAdd(t, c, good(idA, "a\tb\x1b[31m\u202ec", t0))
+	r, _ := c.Flush(idA)
+	if want := "a\tb\ufffd[31m\ufffdc"; len(r.Lines) != 1 || r.Lines[0] != want {
+		t.Errorf("Lines = %q, want [%q]", r.Lines, want)
 	}
 }
 

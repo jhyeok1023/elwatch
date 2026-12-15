@@ -5,12 +5,18 @@ import (
 	"net/netip"
 	"strings"
 
+	"github.com/jhyeok1023/elwatch/internal/journal"
 	"github.com/jhyeok1023/elwatch/internal/notify"
 	"github.com/jhyeok1023/elwatch/internal/secupdate"
 	"github.com/jhyeok1023/elwatch/internal/sshlogin"
 )
 
 const unknownHost = "알 수 없음"
+
+// maxRawSSHRunes bounds the sshd message copied into an alert. It matches
+// sshd's own 1024-byte log buffer, so genuine messages are not cut and the
+// client address at their end stays visible.
+const maxRawSSHRunes = 1024
 
 func sshMessage(ev sshlogin.Event) notify.Message {
 	host := ev.Host
@@ -32,6 +38,33 @@ func sshMessage(ev sshlogin.Event) notify.Message {
 		},
 		Time: ev.Time,
 	}
+}
+
+// rawSSHMessage reports a login whose message could not be parsed. The source
+// of e must already be verified.
+func rawSSHMessage(e journal.Entry) notify.Message {
+	host := sshlogin.ValidHost(e.Fields["_HOSTNAME"])
+	if host == "" {
+		host = unknownHost
+	}
+	return notify.Message{
+		Title:        "SSH 로그인 알림: 형식 확인 필요",
+		Severity:     notify.SeverityWarning,
+		Fields:       []notify.Field{{Name: "호스트", Value: host, Short: true}},
+		Body:         truncateRunes(journal.Sanitize(e.Fields["MESSAGE"]), maxRawSSHRunes),
+		Preformatted: true,
+		Time:         e.Realtime,
+	}
+}
+
+// truncateRunes shortens s to at most limit runes, ending with an ellipsis if
+// anything was cut.
+func truncateRunes(s string, limit int) string {
+	rs := []rune(s)
+	if len(rs) <= limit {
+		return s
+	}
+	return string(rs[:limit-1]) + "…"
 }
 
 func updateMessage(r secupdate.Report, pkgs []secupdate.Package) notify.Message {

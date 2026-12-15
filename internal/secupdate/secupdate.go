@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/jhyeok1023/elwatch/internal/journal"
 )
@@ -185,7 +184,7 @@ func (c *Collector) Add(e journal.Entry) (bool, error) {
 		ru = &run{report: Report{
 			InvocationID: id,
 			Unit:         unit,
-			Host:         sanitize(e.Fields["_HOSTNAME"]),
+			Host:         journal.Sanitize(e.Fields["_HOSTNAME"]),
 			Start:        e.Realtime,
 			End:          e.Realtime,
 		}}
@@ -203,7 +202,7 @@ func (c *Collector) Add(e journal.Entry) (bool, error) {
 		r.End = e.Realtime
 	}
 
-	line := sanitize(msg)
+	line := journal.Sanitize(msg)
 	if len(r.Lines) >= c.cfg.MaxLines || ru.bytes+len(line) > c.cfg.MaxBytes {
 		r.Truncated = true
 		return true, nil
@@ -279,23 +278,6 @@ func validInvocationID(id string) bool {
 		}
 	}
 	return true
-}
-
-// sanitize replaces invalid UTF-8, control characters other than tab, and
-// Unicode format characters (such as bidirectional overrides) with U+FFFD so
-// that journal content cannot inject terminal or layout control into
-// notifications.
-func sanitize(s string) string {
-	s = strings.ToValidUTF8(s, "�")
-	return strings.Map(func(r rune) rune {
-		if r == '\t' {
-			return r
-		}
-		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
-			return '�'
-		}
-		return r
-	}, s)
 }
 
 // Len returns the number of invocations currently buffered.

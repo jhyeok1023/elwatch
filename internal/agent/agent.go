@@ -201,6 +201,7 @@ func (a *Agent) handleSSH(ctx context.Context, e journal.Entry) {
 		a.logger.Warn("possible spoofed sshd log", "err", err)
 	case err != nil:
 		a.logger.Warn("malformed sshd log", "err", err)
+		a.send(ctx, rawSSHMessage(e))
 	case ok:
 		a.send(ctx, sshMessage(ev))
 	}
