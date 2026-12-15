@@ -1,0 +1,47 @@
+# Build context is the repository root:
+#   podman build -f deploy/Containerfile -t localhost/elwatch:latest .
+
+FROM registry.access.redhat.com/ubi10/ubi:10.3 AS builder
+
+ARG GO_VERSION=1.27.5
+ARG GO_SHA256=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
+RUN dnf install -y --nodocs --setopt=install_weak_deps=0 gcc glibc-devel tar gzip \
+    && dnf clean all
+
+RUN curl -fsSL --proto '=https' --tlsv1.2 -o /tmp/go.tar.gz \
+        "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" \
+    && echo "${GO_SHA256}  /tmp/go.tar.gz" | sha256sum -c - \
+    && tar -C /usr/local -xzf /tmp/go.tar.gz \
+    && rm /tmp/go.tar.gz
+
+ENV PATH=/usr/local/go/bin:$PATH \
+    GOFLAGS=-mod=readonly \
+    GOTOOLCHAIN=local
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+RUN CGO_ENABLED=1 go build -trimpath -ldflags=-s -o /out/elwatch ./cmd/elwatch
+
+FROM registry.access.redhat.com/ubi10/ubi-minimal:10.3
+
+LABEL org.opencontainers.image.title="elwatch" \
+      org.opencontainers.image.description="Security alert agent for RHEL-family hosts" \
+      org.opencontainers.image.source="https://github.com/jhyeok1023/elwatch" \
+      org.opencontainers.image.licenses="BSD-3-Clause"
+
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
+# systemd-libs provides libsystemd.so.0, which sdjournal loads at run time.
+RUN microdnf install -y --nodocs --setopt=install_weak_deps=0 systemd-libs ca-certificates \
+    && microdnf clean all
+
+COPY --from=builder /out/elwatch /usr/local/bin/elwatch
+
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/elwatch"]
