@@ -3,6 +3,7 @@ package agent
 import (
 	"fmt"
 	"net/netip"
+	"regexp"
 	"strings"
 
 	"github.com/jhyeok1023/elwatch/internal/journal"
@@ -17,6 +18,10 @@ const unknownHost = "알 수 없음"
 // sshd's own 1024-byte log buffer, so genuine messages are not cut and the
 // client address at their end stays visible.
 const maxRawSSHRunes = 1024
+
+// urlUserinfoRE matches the credentials part of a URL. It is greedy because an
+// unescaped password may itself contain an at sign.
+var urlUserinfoRE = regexp.MustCompile(`://[^/\s]*@`)
 
 func sshMessage(ev sshlogin.Event) notify.Message {
 	host := ev.Host
@@ -94,12 +99,14 @@ func packageSections(pkgs []secupdate.Package) []notify.Section {
 	return sections
 }
 
+// rawUpdateMessage reports dnf output that could not be parsed. URL credentials
+// are removed because dnf errors can quote a repository's full base URL.
 func rawUpdateMessage(r secupdate.Report) notify.Message {
 	return notify.Message{
 		Title:        "보안 업데이트 알림: 형식 확인 필요",
 		Severity:     notify.SeverityWarning,
 		Fields:       reportFields(r),
-		Body:         strings.Join(r.Lines, "\n"),
+		Body:         urlUserinfoRE.ReplaceAllString(strings.Join(r.Lines, "\n"), "://***@"),
 		Preformatted: true,
 		Time:         r.End,
 	}

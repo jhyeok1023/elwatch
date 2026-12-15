@@ -54,3 +54,18 @@ func TestHarmlessReportSendsNothing(t *testing.T) {
 		t.Errorf("got %d messages, want 0: %+v", got, h.notifier.Messages())
 	}
 }
+
+func TestRawUpdateMessageHidesURLCredentials(t *testing.T) {
+	tests := []struct{ name, line, want string }{
+		{"user and password", "Status code: 404 for https://user:pw@repo.example/x (IP: 192.0.2.1)", "Status code: 404 for https://***@repo.example/x (IP: 192.0.2.1)"},
+		{"at sign in password", "https://user:p@w@repo.example/x", "https://***@repo.example/x"},
+		{"no credentials", "https://repo.example/pkg@1/x", "https://repo.example/pkg@1/x"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := rawUpdateMessage(secupdate.Report{Lines: []string{tt.line}}).Body; got != tt.want {
+				t.Errorf("Body = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
