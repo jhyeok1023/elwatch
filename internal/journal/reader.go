@@ -114,7 +114,7 @@ func (r *Reader) Seek(cursor string) error {
 	}
 	// The cursor entry is gone, so the entry we landed on is unprocessed.
 	// Step back so that Next returns it.
-	if _, err := r.j.Previous(); err != nil {
+	if err := r.stepBack(); err != nil {
 		return fmt.Errorf("journal: step back from cursor: %w", err)
 	}
 	return nil
@@ -126,8 +126,22 @@ func (r *Reader) seekEnd() error {
 	if err := r.j.SeekTail(); err != nil {
 		return fmt.Errorf("journal: seek to tail: %w", err)
 	}
-	if _, err := r.j.Previous(); err != nil {
+	if err := r.stepBack(); err != nil {
 		return fmt.Errorf("journal: step back from tail: %w", err)
+	}
+	return nil
+}
+
+// stepBack moves to the previous matching entry, or to the head of the journal
+// if there is none. Previous alone does not move in that case, and the next
+// entry would be skipped.
+func (r *Reader) stepBack() error {
+	n, err := r.j.Previous()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return r.j.SeekHead()
 	}
 	return nil
 }
