@@ -30,6 +30,19 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=1 go build -trimpath -ldflags=-s -o /out/elwatch ./cmd/elwatch
 
+FROM builder AS licenses
+
+ARG GO_LICENSES_VERSION=v2.0.1
+
+RUN go install "github.com/google/go-licenses/v2@${GO_LICENSES_VERSION}"
+
+# go-licenses skips the standard library, which is linked into the binary too.
+RUN CGO_ENABLED=1 "$(go env GOPATH)/bin/go-licenses" save ./cmd/elwatch \
+        --ignore=github.com/jhyeok1023/elwatch \
+        --save_path=/out/licenses/third_party \
+    && install -D -m 0644 /usr/local/go/LICENSE /out/licenses/third_party/go/LICENSE \
+    && install -m 0644 LICENSE /out/licenses/LICENSE
+
 FROM registry.access.redhat.com/ubi10/ubi-minimal:10.3
 
 LABEL org.opencontainers.image.title="elwatch" \
@@ -44,6 +57,7 @@ RUN microdnf install -y --nodocs --setopt=install_weak_deps=0 systemd-libs ca-ce
     && microdnf clean all
 
 COPY --from=builder /out/elwatch /usr/local/bin/elwatch
+COPY --from=licenses /out/licenses /licenses
 
 USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/elwatch"]

@@ -31,4 +31,4 @@ RHEL 계열 서버용 보안 알림 에이전트
 
 ## 라이선스
 
-이 프로젝트는 [BSD-3-Clause](LICENSE) 라이선스로 배포됩니다.
+이 프로젝트는 [BSD-3-Clause](LICENSE) 라이선스로 배포됩니다. 릴리스 이미지에 포함된 Go 의존성의 라이선스 고지문은 이미지의 `/licenses/third_party`에 있습니다.
