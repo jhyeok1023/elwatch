@@ -8,7 +8,9 @@ ARG GO_SHA256=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
 
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
-RUN dnf install -y --nodocs --setopt=install_weak_deps=0 gcc glibc-devel tar gzip \
+# systemd-devel provides the sd-journal.h header that sdjournal's cgo code
+# includes; the library itself is loaded at run time.
+RUN dnf install -y --nodocs --setopt=install_weak_deps=0 gcc glibc-devel systemd-devel tar gzip \
     && dnf clean all
 
 RUN curl -fsSL --proto '=https' --tlsv1.2 -o /tmp/go.tar.gz \

@@ -24,7 +24,7 @@ func TestLoadDefaults(t *testing.T) {
 	want := Config{
 		JournalDir:         "/var/log/journal",
 		StateDir:           "/var/lib/elwatch",
-		DiscordWebhookFile: "/run/secrets/elwatch-discord-webhook",
+		DiscordWebhookFile: "/run/elwatch/discord-webhook",
 		SSH:                sshlogin.DefaultConfig(),
 		SecUpdate:          secupdate.DefaultConfig(),
 		LogLevel:           slog.LevelInfo,

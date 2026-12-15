@@ -21,9 +21,12 @@ const maxInvocations = 16
 
 const invocationIDLen = 32
 
+// ManagerScope is the unit of systemd's own log entries. A journal reader
+// must include it to deliver the run completion messages Add looks for.
+const ManagerScope = "init.scope"
+
 const (
 	outputTransport = "stdout"
-	managerScope    = "init.scope"
 	managerComm     = "systemd"
 	// unitSuccessMessageID is systemd's catalog ID for "Deactivated
 	// successfully", logged by PID 1 when a unit finishes without error.
@@ -149,7 +152,7 @@ func NewCollector(cfg Config) (*Collector, error) {
 // concurrency cap yields ErrTooManyInvocations and is dropped.
 func (c *Collector) Add(e journal.Entry) (bool, error) {
 	unit := e.Fields["_SYSTEMD_UNIT"]
-	if unit == managerScope {
+	if unit == ManagerScope {
 		return false, c.markFinished(e)
 	}
 	if !c.units[unit] {

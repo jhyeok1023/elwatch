@@ -1,0 +1,90 @@
+// Command elwatch watches the host systemd journal for SSH logins and
+// dnf-automatic security update reports and sends them to Discord.
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"slices"
+	"syscall"
+
+	"github.com/jhyeok1023/elwatch/internal/agent"
+	"github.com/jhyeok1023/elwatch/internal/config"
+	"github.com/jhyeok1023/elwatch/internal/journal"
+	"github.com/jhyeok1023/elwatch/internal/notify/discord"
+	"github.com/jhyeok1023/elwatch/internal/secupdate"
+	"github.com/jhyeok1023/elwatch/internal/sshlogin"
+	"github.com/jhyeok1023/elwatch/internal/state"
+)
+
+func main() {
+	if err := run(); err != nil {
+		slog.Error("elwatch stopped", "err", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	cfg, err := config.Load(os.Getenv)
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
+	slog.SetDefault(logger)
+
+	webhookURL, err := config.ReadWebhookURL(cfg.DiscordWebhookFile)
+	if err != nil {
+		return fmt.Errorf("read webhook URL: %w", err)
+	}
+	notifier, err := discord.New(webhookURL)
+	if err != nil {
+		return fmt.Errorf("create Discord notifier: %w", err)
+	}
+	collector, err := secupdate.NewCollector(cfg.SecUpdate)
+	if err != nil {
+		return fmt.Errorf("create update collector: %w", err)
+	}
+
+	store, err := state.NewFileStore(cfg.StateDir)
+	if err != nil {
+		return fmt.Errorf("open state: %w", err)
+	}
+	cursor, err := store.Load()
+	switch {
+	case errors.Is(err, state.ErrCorrupt):
+		logger.Warn("journal cursor is corrupt, starting from the end of the journal", "err", err)
+		cursor = ""
+	case err != nil:
+		return fmt.Errorf("load journal cursor: %w", err)
+	}
+
+	reader, err := journal.Open(cfg.JournalDir, journalUnits(cfg))
+	if err != nil {
+		return fmt.Errorf("open journal: %w", err)
+	}
+	defer reader.Close()
+	if err := reader.Seek(cursor); err != nil {
+		return fmt.Errorf("seek journal: %w", err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+
+	logger.Info("elwatch started", "journal_dir", cfg.JournalDir, "resumed", cursor != "")
+	a := agent.New(sshlogin.NewParser(cfg.SSH), collector, reader, store, notifier, logger)
+	if err := a.Run(ctx); err != nil {
+		return fmt.Errorf("run agent: %w", err)
+	}
+	logger.Info("elwatch stopped")
+	return nil
+}
+
+func journalUnits(cfg config.Config) []string {
+	units := slices.Concat(cfg.SSH.Units, cfg.SecUpdate.Units, []string{secupdate.ManagerScope})
+	slices.Sort(units)
+	return slices.Compact(units)
+}

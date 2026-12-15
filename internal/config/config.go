@@ -18,7 +18,7 @@ import (
 const (
 	defaultJournalDir  = "/var/log/journal"
 	defaultStateDir    = "/var/lib/elwatch"
-	defaultWebhookFile = "/run/secrets/elwatch-discord-webhook"
+	defaultWebhookFile = "/run/elwatch/discord-webhook"
 
 	maxWebhookFileSize = 4 << 10
 )
