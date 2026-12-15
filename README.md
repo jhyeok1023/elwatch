@@ -2,7 +2,10 @@
 
 RHEL 계열 서버용 보안 알림 에이전트
 
-## Features
+> 개인 서버 운영을 목적으로 만든 도구입니다. 별도의 지원은 제공하지 않으며, 필요한 경우 fork 해서 사용해 주십시오.  
+> 해당 도구 사용으로 발생한 문제에 대해서는 책임지지 않습니다.
+
+## 기능
 
 - [x] SSH 접속 알림
 - [x] 보안 업데이트 알림 (dnf)
@@ -26,6 +29,6 @@ RHEL 계열 서버용 보안 알림 에이전트
 
 - go1.27.5
 
-## License
+## 라이선스
 
-This project is licensed under the [BSD-3-Clause](LICENSE) license.
+이 프로젝트는 [BSD-3-Clause](LICENSE) 라이선스로 배포됩니다.
