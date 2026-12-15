@@ -42,15 +42,25 @@ sudo dnf install -y dnf-automatic
 sudo systemctl enable --now dnf-automatic-notifyonly.timer
 ```
 
-## 2. 이미지 빌드
+## 2. 이미지 준비
 
-quadlet이 rootful이므로 root의 이미지 저장소에 빌드해야 한다.
+릴리스 이미지는 `v*.*.*` 태그를 push하면 GitHub Actions(`release` 워크플로)가 테스트 후 빌드해 `ghcr.io/jhyeok1023/elwatch:<버전>`으로 올리고, 빌드 출처 증명(provenance attestation)을 함께 게시한다. 워크플로 실행 요약에 digest가 고정된 `Image=` 줄이 나온다.
+
+`deploy/quadlet/elwatch.container`의 `Image=` 줄을 그 값으로 바꾼다. 태그 대신 digest로 고정하므로 레지스트리의 태그가 바뀌어도 서버의 이미지는 바뀌지 않는다. 업그레이드할 때는 새 릴리스의 digest로 바꾸고 `daemon-reload` 후 재시작한다.
+
+받기 전에 출처를 확인하려면(선택, `gh` CLI 필요):
+
+```sh
+gh attestation verify oci://ghcr.io/jhyeok1023/elwatch@sha256:<digest> --owner jhyeok1023
+```
+
+직접 빌드할 때는 root 이미지 저장소에 빌드하고 `Image=localhost/elwatch:latest`, `Pull=never`로 바꾼다.
 
 ```sh
 sudo podman build -f deploy/Containerfile -t localhost/elwatch:latest .
 ```
 
-- 빌드 스테이지: `ubi10/ubi:10.3` + Go 1.27.5 (공식 tarball, sha256 고정 검증). cgo가 필요해 gcc와 glibc-devel을 설치한다.
+- 빌드 스테이지: `ubi10/ubi:10.3` + Go 1.27.5 (공식 tarball, sha256 고정 검증). cgo가 필요해 gcc, glibc-devel, systemd-devel(`sd-journal.h`)을 설치한다.
 - 런타임 스테이지: `ubi10/ubi-minimal:10.3` + `systemd-libs`(sdjournal이 `libsystemd.so.0`을 로드), `ca-certificates`.
 - 두 베이스 이미지의 태그는 같은 마이너(10.3)로 맞춘다. 올릴 때는 함께 올린다.
 

@@ -4,8 +4,10 @@ Wants=network-online.target
 After=network-online.target
 
 [Container]
-Image=localhost/elwatch:latest
-Pull=never
+# Pin the release by digest; the release workflow prints this line in its
+# summary. Replace the digest when upgrading.
+Image=ghcr.io/jhyeok1023/elwatch@sha256:REPLACE_WITH_RELEASE_DIGEST
+Pull=missing
 ContainerName=elwatch
 
 User=10001
