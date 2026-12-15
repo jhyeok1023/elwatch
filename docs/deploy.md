@@ -76,6 +76,8 @@ sudo bash -c 'read -rsp "Discord webhook URL: " url; echo; printf "%s" "$url" | 
 
 ## 4. quadlet 설치와 시작
 
+먼저 7.1의 SELinux 정책을 적용한다. 정책 없이 시작하면 journal을 열지 못해 종료한다.
+
 ```sh
 sudo install -m 0644 deploy/quadlet/elwatch.container deploy/quadlet/elwatch-state.volume /etc/containers/systemd/
 sudo systemctl daemon-reload
@@ -114,34 +116,43 @@ sudo journalctl -u elwatch.service -f
 
 `type=mount,uid=10001,gid=10001,mode=0400,target=...`을 쓴다. `quadlet -dryrun`이 이 값을 그대로 `podman run --secret`에 전달함을 확인했다.
 
-## 7. SELinux 문제 해결
+## 7. SELinux 정책
 
-SELinux는 Enforcing을 전제로 한다. 에이전트는 SELinux 설정을 스스로 바꾸지 않는다. `setenforce 0`, permissive/disabled 전환, `chcon`, journal 재레이블은 해결책이 아니다.
+SELinux는 Enforcing을 전제로 한다. 에이전트는 SELinux 설정을 스스로 바꾸지 않는다. `setenforce 0`, permissive/disabled 전환, `chcon`, journal 재레이블, `label=disable`은 해결책이 아니다.
 
-### 7.1 거부 확인
+기본 컨테이너 타입(`container_t`)은 호스트 journal(`var_log_t`)을 읽지 못하고, 이 거부는 dontaudit 규칙 때문에 AVC로 남지 않는다. 그래서 이 컨테이너 전용 타입 `elwatch.process`를 정의한 정책 `deploy/selinux/elwatch.cil`을 쓴다. Rocky Linux 10.3에서 udica 0.2.8로 생성해 검토했고, 호스트에서 확인한 AVC 거부에 맞춰 수정했다. 변경 내용은 파일 머리 주석에 있다.
 
-```sh
-sudo ausearch -m AVC,USER_AVC -ts recent
-```
+### 7.1 적용
 
-journal 읽기에서 `container_t`가 `var_log_t` 파일을 읽지 못해 거부될 가능성이 있다. 실제 거부가 나타났을 때만 아래 절차로 간다.
-
-### 7.2 udica로 정책 생성
+quadlet을 시작하기 전에 한 번 적용한다. udica의 기본 템플릿이 필요하다.
 
 ```sh
 sudo dnf install -y udica
-sudo podman inspect elwatch | sudo udica elwatch_container
+sudo semodule -i deploy/selinux/elwatch.cil /usr/share/udica/templates/base_container.cil
+sudo semodule -l | grep -E '^(elwatch|base_container)$'
 ```
 
-1. 생성된 `elwatch_container.cil`의 내용을 검토한다. 필요한 접근(journal 읽기, 상태 디렉터리)만 허용하는지 확인한다.
-2. 검토 후에만 적용한다. 적용 명령은 udica 출력이 안내하는 `semodule -i ...`를 따른다.
-3. quadlet에 `SecurityLabelType=<타입>`을 추가하고 `daemon-reload` 후 재시작한다.
+`deploy/quadlet/elwatch.container`에는 `SecurityLabelType=elwatch.process`가 이미 들어 있다.
 
-`<타입>` 이름은 호스트에서 udica가 출력한 값을 그대로 쓴다. 이 문서의 어떤 값도 추측해 적지 않는다.
+### 7.2 허용 범위
 
-### 7.3 재확인
+- `var_log_t`: 디렉터리와 파일 읽기, 파일 mmap(libsystemd), 디렉터리 inotify 감시. 쓰기·생성·삭제는 없다. 마운트가 `/var/log/journal`뿐이라 다른 로그에는 닿지 않는다.
+- `container_file_t`: 상태 볼륨과 secret 읽기·쓰기. 기본 템플릿의 `mcs_constrained_type` 때문에 이 컨테이너의 MCS 카테고리가 붙은 파일로 제한된다.
+- `http_port_t` `name_connect`: Discord 웹훅 HTTPS 연결. `http_port_t`에 묶인 다른 포트(80, 8443 등)도 SELinux상 허용되지만 프로그램은 https 웹훅 URL만 받는다. listen/bind는 허용하지 않는다.
+
+### 7.3 거부가 생길 때
 
 ```sh
 sudo ausearch -m AVC,USER_AVC -ts recent
 sudo journalctl -u elwatch.service -n 50
 ```
+
+거부된 권한과 대상 타입을 확인한 뒤, 필요한 최소 규칙만 정책에 추가하고 검토 후 다시 적용한다. `audit2allow` 출력은 검토 전에 적용하지 않는다.
+
+### 7.4 되돌리기
+
+```sh
+sudo semodule -r elwatch
+```
+
+`base_container`는 다른 udica 정책도 쓰는 공용 템플릿이므로, 다른 udica 정책이 없을 때만 함께 제거한다.

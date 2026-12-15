@@ -1,0 +1,22 @@
+; SELinux policy for the elwatch container, generated with udica 0.2.8 on
+; Rocky Linux 10.3 and reviewed by hand. Load it together with udica's base
+; template:
+;   semodule -i elwatch.cil /usr/share/udica/templates/base_container.cil
+; and run the container with SecurityLabelType=elwatch.process.
+;
+; Changes from the udica output, each confirmed by an AVC denial on the host:
+;   - var_log_t file map: libsystemd reads journal files through mmap.
+;   - var_log_t dir watch: libsystemd watches journal directories with inotify.
+;   - http_port_t name_connect: HTTPS to the Discord webhook.
+; Removed from the udica output: var_log_t fifo_file and sock_file rules, as
+; the journal directory contains neither.
+(block elwatch
+    (blockinherit container)
+    (allow process container_file_t ( dir ( add_name create getattr ioctl lock open read remove_name rmdir search setattr write )))
+    (allow process container_file_t ( file ( append create getattr ioctl lock map open read rename setattr unlink write )))
+    (allow process container_file_t ( fifo_file ( getattr read write append ioctl lock open )))
+    (allow process container_file_t ( sock_file ( append getattr open read write )))
+    (allow process var_log_t ( dir ( getattr ioctl lock open read search watch )))
+    (allow process var_log_t ( file ( getattr ioctl lock map open read )))
+    (allow process http_port_t ( tcp_socket ( name_connect )))
+)

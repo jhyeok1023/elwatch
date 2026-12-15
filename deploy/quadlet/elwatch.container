@@ -18,6 +18,8 @@ GroupAdd=190
 ReadOnly=true
 DropCapability=all
 NoNewPrivileges=true
+# Type from deploy/selinux/elwatch.cil; load that module before starting.
+SecurityLabelType=elwatch.process
 
 # No relabel option on purpose: never relabel the host journal.
 Volume=/var/log/journal:/var/log/journal:ro
