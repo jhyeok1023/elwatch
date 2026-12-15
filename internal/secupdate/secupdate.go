@@ -265,6 +265,14 @@ func (c *Collector) Ready(now time.Time) []Report {
 	return out
 }
 
+// ExtendIdle postpones the idle expiry of all buffered runs by d. Callers use
+// it to exclude time during which they could not pass entries to Add.
+func (c *Collector) ExtendIdle(d time.Duration) {
+	for _, ru := range c.runs {
+		ru.lastSeen = ru.lastSeen.Add(d)
+	}
+}
+
 // validInvocationID reports whether id is 32 lowercase hexadecimal characters,
 // the form systemd uses for invocation IDs.
 func validInvocationID(id string) bool {

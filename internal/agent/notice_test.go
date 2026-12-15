@@ -10,6 +10,7 @@ import (
 
 	"github.com/jhyeok1023/elwatch/internal/journal"
 	"github.com/jhyeok1023/elwatch/internal/notify"
+	"github.com/jhyeok1023/elwatch/internal/notify/discord"
 	"github.com/jhyeok1023/elwatch/internal/state"
 )
 
@@ -93,7 +94,7 @@ func TestRepeatedReports(t *testing.T) {
 func TestDroppedReportRepeatedNextRun(t *testing.T) {
 	h := newHarness(t, nil)
 	for range maxAttempts {
-		h.notifier.failures = append(h.notifier.failures, errors.New("boom"))
+		h.notifier.failures = append(h.notifier.failures, &discord.StatusError{StatusCode: 400})
 	}
 	if got := h.runAll(t, []dailyRun{{0, rocky10Report}}); got != 0 {
 		t.Fatalf("got %d messages, want 0", got)

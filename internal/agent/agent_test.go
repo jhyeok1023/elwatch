@@ -511,10 +511,10 @@ func TestRetryThenSuccess(t *testing.T) {
 	}
 }
 
-func TestRetryGivesUp(t *testing.T) {
+func TestRejectedMessageGivesUp(t *testing.T) {
 	h := newHarness(t, loginEntries())
 	for range 10 {
-		h.notifier.failures = append(h.notifier.failures, errors.New("boom"))
+		h.notifier.failures = append(h.notifier.failures, &discord.StatusError{StatusCode: 400})
 	}
 	h.run(t, func() bool { return len(h.store.Saved()) == 1 })
 

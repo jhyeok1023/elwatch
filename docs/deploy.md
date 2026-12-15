@@ -99,6 +99,12 @@ sudo systemctl status elwatch.service
 sudo journalctl -u elwatch.service -f
 ```
 
+네트워크나 Discord 장애 중이거나 웹훅이 폐기되면 알림은 버려지지 않고 대기하며, 로그에 `send notification failed, retrying` 경고가 반복된다 (ADR 0009 참고). 장애가 풀리면 밀린 알림을 순서대로 보낸다. 웹훅이 폐기된 경우(상태 코드 401, 403, 404)에는 3장의 방법으로 secret을 교체한 뒤 서비스를 재시작한다.
+
+```sh
+sudo systemctl restart elwatch.service
+```
+
 ## 6. 설계 메모
 
 ### 상태 볼륨의 `:U,Z`

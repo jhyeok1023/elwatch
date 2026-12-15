@@ -263,6 +263,19 @@ func TestReady(t *testing.T) {
 	}
 }
 
+func TestExtendIdle(t *testing.T) {
+	const idle, blocked = 30 * time.Second, time.Hour
+	c := newCollector(t, func(c *Config) { c.IdleTimeout = idle })
+	mustAdd(t, c, good(idA, "x", t0))
+	c.ExtendIdle(blocked)
+	if got := c.Ready(t0.Add(blocked + idle)); len(got) != 0 {
+		t.Errorf("Ready = %+v, want none within the extended period", got)
+	}
+	if got := c.Ready(t0.Add(blocked + idle + time.Nanosecond)); len(got) != 1 {
+		t.Errorf("Ready returned %d reports after the extended period, want 1", len(got))
+	}
+}
+
 func TestReadyOrderAndSelective(t *testing.T) {
 	c := newCollector(t, nil)
 	mustAdd(t, c, good(idB, "b", t0))
