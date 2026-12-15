@@ -383,3 +383,20 @@ func TestSuccessMessageChecks(t *testing.T) {
 		})
 	}
 }
+
+func TestLen(t *testing.T) {
+	c := newCollector(t, nil)
+	if got := c.Len(); got != 0 {
+		t.Fatalf("Len() = %d, want 0", got)
+	}
+	mustAdd(t, c, good(idA, "a", t0))
+	mustAdd(t, c, good(idB, "b", t0))
+	mustAdd(t, c, good(idB, "c", t0))
+	if got := c.Len(); got != 2 {
+		t.Fatalf("Len() = %d, want 2", got)
+	}
+	c.Flush(idA)
+	if got := c.Len(); got != 1 {
+		t.Fatalf("Len() after Flush = %d, want 1", got)
+	}
+}
