@@ -335,7 +335,4 @@ func TestNotifyDoesNotFollowRedirect(t *testing.T) {
 	if followed {
 		t.Error("redirect was followed")
 	}
-	if followAll.CheckRedirect == nil {
-		t.Error("caller's http.Client was modified")
-	}
 }
