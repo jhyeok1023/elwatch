@@ -19,6 +19,7 @@ func entry(msg string) journal.Entry {
 			"_UID":          "0",
 			"_SYSTEMD_UNIT": "sshd.service",
 			"_COMM":         "sshd-session",
+			"_EXE":          "/usr/libexec/openssh/sshd-session",
 			"_HOSTNAME":     "web01",
 		},
 		Realtime: testTime,
@@ -90,6 +91,16 @@ func TestParse(t *testing.T) {
 		{
 			name:    "right comm but other unit",
 			entry:   with(entry("Accepted publickey for root from 192.0.2.1 port 1 ssh2"), "_SYSTEMD_UNIT", "evil.service"),
+			wantErr: ErrUntrustedSource,
+		},
+		{
+			name:    "renamed process with sshd-session comm",
+			entry:   with(entry("Accepted publickey for root from 192.0.2.1 port 1 ssh2"), "_EXE", "/usr/bin/python3.12"),
+			wantErr: ErrUntrustedSource,
+		},
+		{
+			name:    "legacy sshd comm",
+			entry:   with(entry("Accepted publickey for root from 192.0.2.1 port 1 ssh2"), "_COMM", "sshd"),
 			wantErr: ErrUntrustedSource,
 		},
 		{
@@ -212,14 +223,14 @@ func TestParse(t *testing.T) {
 }
 
 func TestParseCustomConfig(t *testing.T) {
-	p := NewParser(Config{Units: []string{"ssh-custom.service"}, Comms: []string{"mysshd"}})
+	p := NewParser(Config{Units: []string{"ssh-custom.service"}, Comms: []string{"mysshd"}, Exes: []string{"/opt/ssh/mysshd"}})
 	msg := "Accepted publickey for alice from 192.0.2.1 port 22 ssh2"
 
 	if _, _, err := p.Parse(entry(msg)); !errors.Is(err, ErrUntrustedSource) {
 		t.Errorf("default source with custom config: error = %v, want ErrUntrustedSource", err)
 	}
 
-	e := with(with(entry(msg), "_SYSTEMD_UNIT", "ssh-custom.service"), "_COMM", "mysshd")
+	e := with(with(with(entry(msg), "_SYSTEMD_UNIT", "ssh-custom.service"), "_COMM", "mysshd"), "_EXE", "/opt/ssh/mysshd")
 	got, ok, err := p.Parse(e)
 	if err != nil || !ok {
 		t.Fatalf("Parse() = %+v, %v, %v; want ok", got, ok, err)
