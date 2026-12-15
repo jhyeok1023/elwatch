@@ -15,6 +15,10 @@ import (
 // noticed promptly.
 const waitInterval = time.Second
 
+// ErrInvalidCursor is returned by Reader.Seek for a string that is not a
+// journal cursor. Callers may seek with an empty cursor instead.
+var ErrInvalidCursor = errors.New("journal: invalid cursor")
+
 // Reader reads entries of selected systemd units from a journal directory.
 //
 // A Reader is not safe for concurrent use.
@@ -81,13 +85,17 @@ func validateUnit(u string) error {
 // the one the cursor refers to; that entry itself is not returned again. If
 // the cursor entry no longer exists, for example because it was rotated away,
 // delivery resumes with the first entry that follows the cursor position in
-// journal order, so no newer entry is skipped.
+// journal order, so no newer entry is skipped. A malformed cursor yields an
+// error wrapping ErrInvalidCursor.
 func (r *Reader) Seek(cursor string) error {
 	if cursor == "" {
 		return r.seekEnd()
 	}
 
 	if err := r.j.SeekCursor(cursor); err != nil {
+		if errors.Is(err, syscall.EINVAL) {
+			return fmt.Errorf("%w: %w", ErrInvalidCursor, err)
+		}
 		return fmt.Errorf("journal: seek to cursor: %w", err)
 	}
 	n, err := r.j.Next()

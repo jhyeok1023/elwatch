@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/coreos/go-systemd/v22/sdjournal"
 )
 
 const journalRemote = "/usr/lib/systemd/systemd-journal-remote"
@@ -214,6 +216,24 @@ func TestSeekMissingCursorResumesAtFollowingEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("resumed after missing cursor with %v", readMessages(t, r, 1))
+}
+
+func TestSeekInvalidCursor(t *testing.T) {
+	j, err := sdjournal.NewJournalFromDir(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &Reader{j: j}
+	t.Cleanup(func() { r.Close() })
+
+	for _, cursor := range []string{"garbage", "s=xyz;i=1", "i=1"} {
+		if err := r.Seek(cursor); !errors.Is(err, ErrInvalidCursor) {
+			t.Errorf("Seek(%q) = %v, want ErrInvalidCursor", cursor, err)
+		}
+	}
+	if err := r.Seek(""); err != nil {
+		t.Errorf("Seek(\"\") after invalid cursor: %v", err)
+	}
 }
 
 func TestNextHonorsCancellation(t *testing.T) {
