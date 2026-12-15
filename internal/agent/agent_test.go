@@ -374,9 +374,12 @@ func TestSecurityUpdateReport(t *testing.T) {
 		t.Errorf("message = %+v", m)
 	}
 	const v = "6.12.0-264.25.1.el10_3"
-	wantBody := "kernel " + v + " (x86_64, Installing)\nkernel-tools " + v + " (x86_64, Upgrading)"
-	if m.Body != wantBody {
-		t.Errorf("Body = %q, want %q", m.Body, wantBody)
+	wantSections := []notify.Section{
+		{Title: "Installing", Items: []notify.Item{{Name: "kernel", Value: v, Note: "x86_64"}}},
+		{Title: "Upgrading", Items: []notify.Item{{Name: "kernel-tools", Value: v, Note: "x86_64"}}},
+	}
+	if !reflect.DeepEqual(m.Sections, wantSections) {
+		t.Errorf("Sections = %+v, want %+v", m.Sections, wantSections)
 	}
 	if got := fieldMap(m); !reflect.DeepEqual(got, map[string]string{"호스트": "odyssey"}) {
 		t.Errorf("fields = %v", got)
@@ -442,7 +445,7 @@ func TestUnparsableReportSendsRawLines(t *testing.T) {
 	h.run(t, func() bool { return len(h.notifier.Messages()) == 1 })
 
 	m := h.notifier.Messages()[0]
-	if m.Title != "보안 업데이트 알림 (형식 확인 필요)" || m.Body != strings.Join(lines, "\n") {
+	if m.Title != "보안 업데이트 알림: 형식 확인 필요" || m.Body != strings.Join(lines, "\n") || !m.Preformatted {
 		t.Errorf("message = %+v", m)
 	}
 	if !strings.Contains(h.logs.String(), "level=WARN") {

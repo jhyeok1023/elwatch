@@ -20,6 +20,11 @@ type Message struct {
 	Severity Severity
 	Fields   []Field
 	Body     string
+	// Preformatted reports that Body relies on its whitespace, as in a
+	// plain-text table.
+	Preformatted bool
+	// Sections are grouped lists shown after Body.
+	Sections []Section
 	Time     time.Time
 }
 
@@ -27,6 +32,26 @@ type Message struct {
 type Field struct {
 	Name  string
 	Value string
+	// Short reports that the value is short enough to share a row with other
+	// fields.
+	Short bool
+	// Literal reports that Value is an identifier, such as an address, to be
+	// read character by character.
+	Literal bool
+}
+
+// Section is a titled list of items in a Message.
+type Section struct {
+	Title string
+	Items []Item
+}
+
+// Item is one entry of a Section. Value is an identifier, such as a version,
+// and Note is secondary detail.
+type Item struct {
+	Name  string
+	Value string
+	Note  string
 }
 
 // Severity classifies how urgent a Message is.

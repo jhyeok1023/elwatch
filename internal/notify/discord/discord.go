@@ -29,6 +29,9 @@ const (
 
 	ellipsis = "…"
 
+	codeFenceOpen  = "```\n"
+	codeFenceClose = "\n```"
+
 	defaultTimeout = 10 * time.Second
 	maxDrainBytes  = 4 << 10
 )
@@ -134,8 +137,9 @@ type embed struct {
 }
 
 type field struct {
-	Name  string `json:"name"`
-	Value string `json:"value"`
+	Name   string `json:"name"`
+	Value  string `json:"value"`
+	Inline bool   `json:"inline,omitempty"`
 }
 
 // Notify posts m to the webhook. It does not retry; on HTTP 429 it returns a
@@ -195,9 +199,8 @@ func parseRetryAfter(v string) time.Duration {
 
 func buildPayload(m notify.Message) payload {
 	e := embed{
-		Title:       truncate(escape(m.Title), maxTitle),
-		Description: truncate(escape(m.Body), maxDescription),
-		Color:       color(m.Severity),
+		Title: truncate(escape(m.Title), maxTitle),
+		Color: color(m.Severity),
 	}
 	if !m.Time.IsZero() {
 		e.Timestamp = m.Time.UTC().Format(time.RFC3339)
@@ -207,12 +210,23 @@ func buildPayload(m notify.Message) payload {
 			break
 		}
 		e.Fields = append(e.Fields, field{
-			Name:  nonEmpty(truncate(escape(f.Name), maxFieldName)),
-			Value: nonEmpty(truncate(escape(f.Value), maxFieldValue)),
+			Name:   nonEmpty(truncate(escape(f.Name), maxFieldName)),
+			Value:  nonEmpty(fieldValue(f)),
+			Inline: f.Short,
 		})
 	}
-	fitTotal(&e)
+	// The description is rendered last, into the space left over, because
+	// shortening finished markdown could cut off a closing delimiter.
+	remaining := fitFields(&e)
+	e.Description = description(m, min(maxDescription, remaining))
 	return payload{Embeds: []embed{e}, AllowedMentions: allowedMentions{Parse: []string{}}}
+}
+
+func fieldValue(f notify.Field) string {
+	if f.Literal {
+		return codeSpan(f.Value, maxFieldValue)
+	}
+	return truncate(escape(f.Value), maxFieldValue)
 }
 
 // nonEmpty returns a zero-width space for empty s because Discord rejects
@@ -224,22 +238,105 @@ func nonEmpty(s string) string {
 	return s
 }
 
-// fitTotal drops trailing fields, then shrinks the description, until the
-// embed is within Discord's combined character limit.
-func fitTotal(e *embed) {
-	total := func() int {
-		n := runeLen(e.Title) + runeLen(e.Description)
-		for _, f := range e.Fields {
-			n += runeLen(f.Name) + runeLen(f.Value)
+// fitFields drops trailing fields until the title and fields are within
+// Discord's combined character limit, and returns the number of characters
+// left for the description.
+func fitFields(e *embed) int {
+	remaining := maxEmbedTotal - runeLen(e.Title)
+	for i, f := range e.Fields {
+		n := runeLen(f.Name) + runeLen(f.Value)
+		if n > remaining {
+			e.Fields = e.Fields[:i]
+			break
 		}
-		return n
+		remaining -= n
 	}
-	for len(e.Fields) > 0 && total() > maxEmbedTotal {
-		e.Fields = e.Fields[:len(e.Fields)-1]
+	return remaining
+}
+
+// description renders the body and sections of m in at most limit characters.
+func description(m notify.Message, limit int) string {
+	var body string
+	if m.Preformatted {
+		body = codeBlock(m.Body, limit)
+	} else {
+		body = truncate(escape(m.Body), limit)
 	}
-	if over := total() - maxEmbedTotal; over > 0 {
-		e.Description = truncate(e.Description, max(0, runeLen(e.Description)-over))
+	if body == "" {
+		return renderSections(m.Sections, limit)
 	}
+	const separator = "\n\n"
+	sections := renderSections(m.Sections, limit-runeLen(body)-runeLen(separator))
+	if sections == "" {
+		return body
+	}
+	return body + separator + sections
+}
+
+// renderSections renders sections as titled lists in at most limit
+// characters. Items that do not fit are left out whole and replaced by a
+// final line with their count.
+func renderSections(sections []notify.Section, limit int) string {
+	left := 0
+	for _, s := range sections {
+		left += len(s.Items)
+	}
+
+	var b strings.Builder
+	used := 0
+	for _, s := range sections {
+		for i, it := range s.Items {
+			chunk := renderItem(it)
+			if i == 0 && s.Title != "" {
+				chunk = fmt.Sprintf("**%s** (%d)\n%s", escape(s.Title), len(s.Items), chunk)
+			}
+			if used > 0 {
+				chunk = "\n" + chunk
+				if i == 0 {
+					chunk = "\n" + chunk
+				}
+			}
+
+			reserved := 0
+			if left > 1 {
+				reserved = runeLen(omittedLine(left)) + 1
+			}
+			if used+runeLen(chunk)+reserved > limit {
+				return b.String() + omittedSuffix(left, used, limit)
+			}
+			b.WriteString(chunk)
+			used += runeLen(chunk)
+			left--
+		}
+	}
+	return b.String()
+}
+
+func omittedSuffix(n, used, limit int) string {
+	s := omittedLine(n)
+	if used > 0 {
+		s = "\n" + s
+	}
+	if used+runeLen(s) > limit {
+		return ""
+	}
+	return s
+}
+
+func omittedLine(n int) string { return fmt.Sprintf("%s +%d", ellipsis, n) }
+
+func renderItem(it notify.Item) string {
+	parts := []string{"•"}
+	if it.Name != "" {
+		parts = append(parts, "**"+escape(it.Name)+"**")
+	}
+	if it.Value != "" {
+		parts = append(parts, codeSpan(it.Value, maxFieldValue))
+	}
+	if it.Note != "" {
+		parts = append(parts, escape(it.Note))
+	}
+	return strings.Join(parts, " ")
 }
 
 func color(s notify.Severity) int {
@@ -273,6 +370,36 @@ func escape(s string) string {
 		}
 	}
 	return b.String()
+}
+
+// codeReplacer neutralizes text placed inside code delimiters, where backslash
+// escapes are shown literally. Without backticks the text cannot close them.
+var codeReplacer = strings.NewReplacer("`", "'", "@", "@\u200b")
+
+var lineBreakReplacer = strings.NewReplacer("\r", " ", "\n", " ")
+
+// codeSpan formats untrusted s as inline code of at most limit characters. It
+// returns an empty string for blank s.
+func codeSpan(s string, limit int) string {
+	s = strings.TrimSpace(lineBreakReplacer.Replace(codeReplacer.Replace(s)))
+	s = truncate(s, limit-2)
+	if s == "" {
+		return ""
+	}
+	return "`" + s + "`"
+}
+
+// codeBlock formats untrusted s as a code block of at most limit characters.
+// It returns an empty string for blank s.
+func codeBlock(s string, limit int) string {
+	if strings.TrimSpace(s) == "" {
+		return ""
+	}
+	s = truncate(codeReplacer.Replace(s), limit-runeLen(codeFenceOpen)-runeLen(codeFenceClose))
+	if s == "" {
+		return ""
+	}
+	return codeFenceOpen + s + codeFenceClose
 }
 
 // truncate shortens escaped text s to at most limit characters, ending with an

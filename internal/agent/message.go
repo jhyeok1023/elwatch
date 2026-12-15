@@ -25,36 +25,50 @@ func sshMessage(ev sshlogin.Event) notify.Message {
 		Title:    "SSH 로그인",
 		Severity: sev,
 		Fields: []notify.Field{
-			{Name: "호스트", Value: host},
-			{Name: "사용자", Value: ev.User},
-			{Name: "접속 주소", Value: netip.AddrPortFrom(ev.Addr, ev.Port).String()},
-			{Name: "인증 방식", Value: ev.Method},
+			{Name: "호스트", Value: host, Short: true},
+			{Name: "사용자", Value: ev.User, Short: true},
+			{Name: "인증 방식", Value: ev.Method, Short: true, Literal: true},
+			{Name: "접속 주소", Value: netip.AddrPortFrom(ev.Addr, ev.Port).String(), Literal: true},
 		},
 		Time: ev.Time,
 	}
 }
 
 func updateMessage(r secupdate.Report, pkgs []secupdate.Package) notify.Message {
-	lines := make([]string, len(pkgs))
-	for i, p := range pkgs {
-		lines[i] = fmt.Sprintf("%s %s (%s, %s)", p.Name, p.Version, p.Arch, p.Section)
-	}
 	return notify.Message{
 		Title:    fmt.Sprintf("보안 업데이트 %d개", len(pkgs)),
 		Severity: notify.SeverityWarning,
 		Fields:   reportFields(r),
-		Body:     strings.Join(lines, "\n"),
+		Sections: packageSections(pkgs),
 		Time:     r.End,
 	}
 }
 
+// packageSections groups pkgs by dnf table section, in order of first
+// appearance.
+func packageSections(pkgs []secupdate.Package) []notify.Section {
+	var sections []notify.Section
+	index := make(map[string]int)
+	for _, p := range pkgs {
+		i, ok := index[p.Section]
+		if !ok {
+			i = len(sections)
+			index[p.Section] = i
+			sections = append(sections, notify.Section{Title: p.Section})
+		}
+		sections[i].Items = append(sections[i].Items, notify.Item{Name: p.Name, Value: p.Version, Note: p.Arch})
+	}
+	return sections
+}
+
 func rawUpdateMessage(r secupdate.Report) notify.Message {
 	return notify.Message{
-		Title:    "보안 업데이트 알림 (형식 확인 필요)",
-		Severity: notify.SeverityWarning,
-		Fields:   reportFields(r),
-		Body:     strings.Join(r.Lines, "\n"),
-		Time:     r.End,
+		Title:        "보안 업데이트 알림: 형식 확인 필요",
+		Severity:     notify.SeverityWarning,
+		Fields:       reportFields(r),
+		Body:         strings.Join(r.Lines, "\n"),
+		Preformatted: true,
+		Time:         r.End,
 	}
 }
 
@@ -63,9 +77,9 @@ func reportFields(r secupdate.Report) []notify.Field {
 	if host == "" {
 		host = unknownHost
 	}
-	fields := []notify.Field{{Name: "호스트", Value: host}}
+	fields := []notify.Field{{Name: "호스트", Value: host, Short: true}}
 	if r.Truncated {
-		fields = append(fields, notify.Field{Name: "잘림", Value: "예"})
+		fields = append(fields, notify.Field{Name: "잘림", Value: "예", Short: true})
 	}
 	return fields
 }
