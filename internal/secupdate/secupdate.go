@@ -294,3 +294,8 @@ func sanitize(s string) string {
 		return r
 	}, s)
 }
+
+// Len returns the number of invocations currently buffered.
+func (c *Collector) Len() int {
+	return len(c.runs)
+}
