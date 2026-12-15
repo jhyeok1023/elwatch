@@ -48,8 +48,10 @@ func newCollector(t *testing.T, mod func(*Config)) *Collector {
 	return c
 }
 
+// mustAdd adds e as if it were received at its journal timestamp.
 func mustAdd(t *testing.T, c *Collector, e journal.Entry) {
 	t.Helper()
+	c.now = func() time.Time { return e.Realtime }
 	ok, err := c.Add(e)
 	if !ok || err != nil {
 		t.Fatalf("Add = %v, %v; want true, nil", ok, err)
@@ -292,4 +294,20 @@ func TestInvocationCap(t *testing.T) {
 		t.Fatal("Flush failed")
 	}
 	mustAdd(t, c, good(id(maxInvocations), "x", t0))
+}
+
+func TestExpireUsesReceiptTime(t *testing.T) {
+	c := newCollector(t, nil)
+	received := t0.Add(24 * time.Hour)
+	c.now = func() time.Time { return received }
+	if ok, err := c.Add(good(idA, "old", t0)); !ok || err != nil {
+		t.Fatalf("Add = %v, %v; want true, nil", ok, err)
+	}
+
+	if got := c.Expire(received.Add(time.Second)); len(got) != 0 {
+		t.Fatalf("Expire right after receipt returned %d reports, want 0", len(got))
+	}
+	if got := c.Expire(received.Add(time.Minute)); len(got) != 1 {
+		t.Fatalf("Expire after idle timeout returned %d reports, want 1", len(got))
+	}
 }

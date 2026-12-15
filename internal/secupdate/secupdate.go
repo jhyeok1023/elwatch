@@ -36,7 +36,8 @@ type Config struct {
 	Units []string
 
 	// IdleTimeout is how long an invocation may go without a new entry before
-	// Expire reports it as finished.
+	// Expire reports it as finished. It is measured on the collector's clock
+	// from when entries are received, not from their journal timestamps.
 	IdleTimeout time.Duration
 
 	// MaxLines is the maximum number of lines kept per invocation.
@@ -74,8 +75,14 @@ type Report struct {
 type Collector struct {
 	cfg   Config
 	units map[string]bool
-	runs  map[string]*Report
-	bytes map[string]int
+	runs  map[string]*run
+	now   func() time.Time
+}
+
+type run struct {
+	report   Report
+	bytes    int
+	lastSeen time.Time
 }
 
 // NewCollector returns a Collector for cfg, or an error if cfg is invalid.
@@ -103,8 +110,8 @@ func NewCollector(cfg Config) (*Collector, error) {
 	return &Collector{
 		cfg:   cfg,
 		units: units,
-		runs:  make(map[string]*Report),
-		bytes: make(map[string]int),
+		runs:  make(map[string]*run),
+		now:   time.Now,
 	}, nil
 }
 
@@ -135,24 +142,26 @@ func (c *Collector) Add(e journal.Entry) (bool, error) {
 		return false, nil
 	}
 
-	r := c.runs[id]
+	ru := c.runs[id]
 	switch {
-	case r == nil:
+	case ru == nil:
 		if len(c.runs) >= maxInvocations {
 			return false, fmt.Errorf("%w: limit %d", ErrTooManyInvocations, maxInvocations)
 		}
-		r = &Report{
+		ru = &run{report: Report{
 			InvocationID: id,
 			Unit:         unit,
 			Host:         sanitize(e.Fields["_HOSTNAME"]),
 			Start:        e.Realtime,
 			End:          e.Realtime,
-		}
-		c.runs[id] = r
-	case r.Unit != unit:
-		return false, fmt.Errorf("%w: invocation ID reused across units %q and %q", ErrUntrustedSource, r.Unit, unit)
+		}}
+		c.runs[id] = ru
+	case ru.report.Unit != unit:
+		return false, fmt.Errorf("%w: invocation ID reused across units %q and %q", ErrUntrustedSource, ru.report.Unit, unit)
 	}
+	ru.lastSeen = c.now()
 
+	r := &ru.report
 	if e.Realtime.Before(r.Start) {
 		r.Start = e.Realtime
 	}
@@ -161,37 +170,39 @@ func (c *Collector) Add(e journal.Entry) (bool, error) {
 	}
 
 	line := sanitize(msg)
-	if len(r.Lines) >= c.cfg.MaxLines || c.bytes[id]+len(line) > c.cfg.MaxBytes {
+	if len(r.Lines) >= c.cfg.MaxLines || ru.bytes+len(line) > c.cfg.MaxBytes {
 		r.Truncated = true
 		return true, nil
 	}
 	r.Lines = append(r.Lines, line)
-	c.bytes[id] += len(line)
+	ru.bytes += len(line)
 	return true, nil
 }
 
 // Flush removes and returns the report for invocationID. The boolean is false
 // if no such invocation is buffered.
 func (c *Collector) Flush(invocationID string) (Report, bool) {
-	r, ok := c.runs[invocationID]
+	ru, ok := c.runs[invocationID]
 	if !ok {
 		return Report{}, false
 	}
 	delete(c.runs, invocationID)
-	delete(c.bytes, invocationID)
-	return *r, true
+	return ru.report, true
 }
 
-// Expire removes and returns the reports whose last entry is more than
-// IdleTimeout before now, ordered by Start and then InvocationID. A report
-// idle for exactly IdleTimeout is not yet expired.
+// Expire removes and returns the reports whose last entry was received more
+// than IdleTimeout before now, ordered by Start and then InvocationID. A
+// report idle for exactly IdleTimeout is not yet expired.
+//
+// Receipt time is used rather than the journal timestamp because a reader
+// catching up on an old journal would otherwise expire runs that are still
+// being read.
 func (c *Collector) Expire(now time.Time) []Report {
 	var out []Report
-	for id, r := range c.runs {
-		if now.Sub(r.End) > c.cfg.IdleTimeout {
-			out = append(out, *r)
+	for id, ru := range c.runs {
+		if now.Sub(ru.lastSeen) > c.cfg.IdleTimeout {
+			out = append(out, ru.report)
 			delete(c.runs, id)
-			delete(c.bytes, id)
 		}
 	}
 	slices.SortFunc(out, func(a, b Report) int {
