@@ -75,7 +75,7 @@ func run() error {
 	defer stop()
 
 	logger.Info("elwatch started", "journal_dir", cfg.JournalDir, "resumed", cursor != "")
-	a := agent.New(sshlogin.NewParser(cfg.SSH), collector, reader, store, notifier, logger)
+	a := agent.New(sshlogin.NewParser(cfg.SSH), collector, reader, store, store, notifier, logger)
 	if err := a.Run(ctx); err != nil {
 		return fmt.Errorf("run agent: %w", err)
 	}

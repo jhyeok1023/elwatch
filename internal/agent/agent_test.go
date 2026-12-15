@@ -17,6 +17,7 @@ import (
 	"github.com/jhyeok1023/elwatch/internal/notify/discord"
 	"github.com/jhyeok1023/elwatch/internal/secupdate"
 	"github.com/jhyeok1023/elwatch/internal/sshlogin"
+	"github.com/jhyeok1023/elwatch/internal/state"
 )
 
 const (
@@ -86,6 +87,22 @@ func (s *fakeStore) Saved() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]string(nil), s.saved...)
+}
+
+type fakeNotices struct {
+	notice  state.Notice
+	loadErr error
+	saveErr error
+}
+
+func (s *fakeNotices) LoadNotice() (state.Notice, error) { return s.notice, s.loadErr }
+
+func (s *fakeNotices) SaveNotice(n state.Notice) error {
+	if s.saveErr != nil {
+		return s.saveErr
+	}
+	s.notice = n
+	return nil
 }
 
 type fakeNotifier struct {
@@ -158,6 +175,7 @@ func (s *fakeSleeper) Delays() []time.Duration {
 type harness struct {
 	src      *fakeSource
 	store    *fakeStore
+	notices  *fakeNotices
 	notifier *fakeNotifier
 	sleeper  *fakeSleeper
 	logs     *syncBuffer
@@ -181,6 +199,7 @@ func newHarness(t *testing.T, entries []journal.Entry, opts ...Option) *harness 
 	h := &harness{
 		src:      &fakeSource{entries: entries},
 		store:    &fakeStore{},
+		notices:  &fakeNotices{},
 		notifier: &fakeNotifier{},
 		sleeper:  &fakeSleeper{},
 		logs:     &syncBuffer{},
@@ -195,7 +214,7 @@ func newHarness(t *testing.T, entries []journal.Entry, opts ...Option) *harness 
 			return time.Now().Add(h.offset)
 		}),
 	}, opts...)
-	h.agent = New(sshlogin.NewParser(sshlogin.DefaultConfig()), col, h.src, h.store, h.notifier, logger, all...)
+	h.agent = New(sshlogin.NewParser(sshlogin.DefaultConfig()), col, h.src, h.store, h.notices, h.notifier, logger, all...)
 	return h
 }
 

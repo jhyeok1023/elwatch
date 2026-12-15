@@ -13,6 +13,7 @@ import (
 	"github.com/jhyeok1023/elwatch/internal/notify"
 	"github.com/jhyeok1023/elwatch/internal/secupdate"
 	"github.com/jhyeok1023/elwatch/internal/sshlogin"
+	"github.com/jhyeok1023/elwatch/internal/state"
 )
 
 const (
@@ -20,6 +21,11 @@ const (
 	maxAttempts         = 5
 	initialBackoff      = time.Second
 	maxBackoff          = time.Minute
+
+	// reminderInterval is how long an unchanged update list stays silent. It
+	// is half a day short of a week because the start of the daily dnf run is
+	// randomized, and a run slightly early on day 7 must not slip to day 8.
+	reminderInterval = 7*24*time.Hour - 12*time.Hour
 )
 
 // Source supplies journal entries in order.
@@ -33,6 +39,13 @@ type Source interface {
 // a restart.
 type CursorStore interface {
 	Save(cursor string) error
+}
+
+// NoticeStore persists the last delivered security update notice, so that an
+// unchanged package list is not notified again after a restart.
+type NoticeStore interface {
+	LoadNotice() (state.Notice, error)
+	SaveNotice(n state.Notice) error
 }
 
 // Option configures an Agent.
@@ -56,7 +69,9 @@ func WithSleep(sleep func(ctx context.Context, d time.Duration) error) Option {
 }
 
 // Agent reads journal entries and sends a notification for each SSH login
-// and each finished security update report.
+// and each finished security update report. A report that lists the same
+// packages as the last delivered one is skipped until a weekly reminder is
+// due.
 //
 // Delivery is at-least-once. The cursor is saved only after an entry has been
 // processed and no dnf run is buffered, because a buffered run would be lost
@@ -69,6 +84,7 @@ type Agent struct {
 	updates      *secupdate.Collector
 	source       Source
 	store        CursorStore
+	notices      NoticeStore
 	notifier     notify.Notifier
 	logger       *slog.Logger
 	tickInterval time.Duration
@@ -78,15 +94,20 @@ type Agent struct {
 	// unsaved is the cursor of the latest processed entry that has not been
 	// saved yet.
 	unsaved string
+
+	// lastNotice is the last delivered update notice. It is kept in memory so
+	// that a failing store does not bring back daily repeats.
+	lastNotice state.Notice
 }
 
 // New returns an Agent that reads from source and notifies through notifier.
-func New(ssh *sshlogin.Parser, updates *secupdate.Collector, source Source, store CursorStore, notifier notify.Notifier, logger *slog.Logger, opts ...Option) *Agent {
+func New(ssh *sshlogin.Parser, updates *secupdate.Collector, source Source, store CursorStore, notices NoticeStore, notifier notify.Notifier, logger *slog.Logger, opts ...Option) *Agent {
 	a := &Agent{
 		ssh:          ssh,
 		updates:      updates,
 		source:       source,
 		store:        store,
+		notices:      notices,
 		notifier:     notifier,
 		logger:       logger,
 		tickInterval: defaultTickInterval,
@@ -108,6 +129,8 @@ type nextResult struct {
 // nil, or until the source fails, in which case it returns that error. It
 // returns only after the goroutine reading the source has exited.
 func (a *Agent) Run(ctx context.Context) error {
+	a.loadNotice()
+
 	ctx, cancel := context.WithCancel(ctx)
 	results := make(chan nextResult)
 	done := make(chan struct{})
@@ -207,8 +230,51 @@ func (a *Agent) sendReport(ctx context.Context, r secupdate.Report) {
 		a.send(ctx, rawUpdateMessage(r))
 	case len(pkgs) == 0:
 		a.logger.Debug("dnf-automatic report without updates", "invocation", r.InvocationID)
+		if a.lastNotice != (state.Notice{}) {
+			a.recordNotice(state.Notice{})
+		}
 	default:
-		a.send(ctx, updateMessage(r, pkgs))
+		a.sendUpdates(ctx, r, pkgs)
+	}
+}
+
+// sendUpdates notifies pkgs unless the same list was delivered recently. Only
+// a delivered list is recorded, so the next run repeats one that was dropped.
+func (a *Agent) sendUpdates(ctx context.Context, r secupdate.Report, pkgs []secupdate.Package) {
+	n := state.Notice{Fingerprint: secupdate.Fingerprint(pkgs), Time: r.End}
+	if a.recentlyNotified(n) {
+		a.logger.Info("security updates unchanged, notification skipped",
+			"packages", len(pkgs), "last_notified", a.lastNotice.Time, "invocation", r.InvocationID)
+		return
+	}
+	if a.send(ctx, updateMessage(r, pkgs)) {
+		a.recordNotice(n)
+	}
+}
+
+// recentlyNotified reports whether n repeats the last notice within
+// reminderInterval. A last notice later than n means the clock was set back;
+// it is not trusted, because it could silence alerts indefinitely.
+func (a *Agent) recentlyNotified(n state.Notice) bool {
+	elapsed := n.Time.Sub(a.lastNotice.Time)
+	return n.Fingerprint == a.lastNotice.Fingerprint && elapsed >= 0 && elapsed < reminderInterval
+}
+
+// loadNotice restores the last notice. On failure the agent continues without
+// one, at the cost of a repeated notification.
+func (a *Agent) loadNotice() {
+	n, err := a.notices.LoadNotice()
+	if err != nil {
+		a.logger.Warn("load last update notice, next report will be notified", "err", err)
+		return
+	}
+	a.lastNotice = n
+}
+
+func (a *Agent) recordNotice(n state.Notice) {
+	a.lastNotice = n
+	if err := a.notices.SaveNotice(n); err != nil {
+		a.logger.Error("save last update notice", "err", err)
 	}
 }
 

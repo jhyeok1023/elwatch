@@ -1,4 +1,5 @@
-// Package state persists the agent's journal read position across restarts.
+// Package state persists the agent's journal read position and its last
+// security update notice across restarts.
 package state
 
 import (
@@ -13,11 +14,12 @@ const (
 	maxCursor  = 512
 )
 
-// ErrCorrupt reports that a stored or supplied cursor is not a valid journal
-// cursor. Callers may discard the state and start fresh.
-var ErrCorrupt = errors.New("state: invalid cursor")
+// ErrCorrupt reports that a stored or supplied cursor or notice is not valid.
+// Callers may discard that state and start fresh.
+var ErrCorrupt = errors.New("state: invalid state")
 
-// FileStore stores the journal cursor in a file inside a directory.
+// FileStore stores the journal cursor and the last notice in separate files
+// inside a directory.
 type FileStore struct {
 	dir string
 }
@@ -56,13 +58,21 @@ func (s *FileStore) Load() (string, error) {
 }
 
 // Save atomically replaces the stored cursor.
-func (s *FileStore) Save(cursor string) (err error) {
+func (s *FileStore) Save(cursor string) error {
 	if err := validate(cursor); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(s.dir, cursorFile+".tmp-*")
-	if err != nil {
+	if err := s.writeFile(cursorFile, []byte(cursor)); err != nil {
 		return fmt.Errorf("state: save cursor: %w", err)
+	}
+	return nil
+}
+
+// writeFile atomically replaces the named file in the state directory.
+func (s *FileStore) writeFile(name string, data []byte) (err error) {
+	f, err := os.CreateTemp(s.dir, name+".tmp-*")
+	if err != nil {
+		return err
 	}
 	defer func() {
 		if err != nil {
@@ -72,24 +82,21 @@ func (s *FileStore) Save(cursor string) (err error) {
 	}()
 
 	if err = f.Chmod(0o600); err != nil {
-		return fmt.Errorf("state: save cursor: %w", err)
+		return err
 	}
-	if _, err = f.WriteString(cursor); err != nil {
-		return fmt.Errorf("state: save cursor: %w", err)
+	if _, err = f.Write(data); err != nil {
+		return err
 	}
 	if err = f.Sync(); err != nil {
-		return fmt.Errorf("state: save cursor: %w", err)
+		return err
 	}
 	if err = f.Close(); err != nil {
-		return fmt.Errorf("state: save cursor: %w", err)
+		return err
 	}
-	if err = os.Rename(f.Name(), filepath.Join(s.dir, cursorFile)); err != nil {
-		return fmt.Errorf("state: save cursor: %w", err)
+	if err = os.Rename(f.Name(), filepath.Join(s.dir, name)); err != nil {
+		return err
 	}
-	if err = syncDir(s.dir); err != nil {
-		return fmt.Errorf("state: save cursor: %w", err)
-	}
-	return nil
+	return syncDir(s.dir)
 }
 
 func syncDir(dir string) error {

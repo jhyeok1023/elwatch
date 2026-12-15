@@ -108,6 +108,10 @@ sudo journalctl -u elwatch.service -f
 - `U`: 볼륨을 컨테이너 사용자(10001)의 소유로 chown한다. 이미지에 passwd 항목이 없어도 쓰기가 가능하다.
 - `Z`: 이 컨테이너 전용 private SELinux 레이블을 붙인다. 다른 컨테이너와 공유하지 않으므로 허용되는 범위다. 볼륨을 공유하게 되면 `z` 또는 레이블 정책을 다시 검토한다.
 
+### 같은 업데이트 목록의 알림
+
+패키지 목록이 지난 알림과 같으면 7일마다만 다시 알린다 (ADR 0008 참고). 건너뛴 실행은 로그에 `security updates unchanged, notification skipped`로 남는다. 마지막 알림 기록은 상태 볼륨의 `notice` 파일에 있다.
+
 ### journal은 재레이블하지 않는다
 
 `/var/log/journal`은 `:ro`만 쓰고 `:z`/`:Z`를 붙이지 않는다. 재레이블하면 journald 자체가 깨질 수 있다.
