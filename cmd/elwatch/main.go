@@ -1,6 +1,6 @@
-// Command elwatch watches the host systemd journal for SSH logins and
-// dnf-automatic security update reports and sends them to Discord. It also
-// sends a heartbeat to Healthchecks.io.
+// Command elwatch watches the host systemd journal for SSH logins, systemd
+// unit failures and dnf-automatic security update reports and sends them to
+// Discord. It also sends a heartbeat to Healthchecks.io.
 package main
 
 import (
@@ -21,6 +21,7 @@ import (
 	"github.com/jhyeok1023/elwatch/internal/secupdate"
 	"github.com/jhyeok1023/elwatch/internal/sshlogin"
 	"github.com/jhyeok1023/elwatch/internal/state"
+	"github.com/jhyeok1023/elwatch/internal/unitfail"
 )
 
 func main() {
@@ -86,7 +87,7 @@ func run() error {
 	defer stop()
 
 	logger.Info("elwatch started", "journal_dir", cfg.JournalDir, "resumed", resumed)
-	a := agent.New(sshlogin.NewParser(cfg.SSH), collector, reader, store, store, notifier, logger, agent.WithHeartbeat(beat))
+	a := agent.New(sshlogin.NewParser(cfg.SSH), collector, unitfail.NewParser(cfg.UnitFail), reader, store, store, notifier, logger, agent.WithHeartbeat(beat))
 	if err := a.Run(ctx); err != nil {
 		return fmt.Errorf("run agent: %w", err)
 	}

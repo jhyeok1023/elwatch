@@ -3,10 +3,13 @@
 package journal
 
 import (
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
 )
+
+var hostRE = regexp.MustCompile(`\A[A-Za-z0-9]([A-Za-z0-9.-]{0,252})\z`)
 
 // Entry is a single systemd journal entry.
 //
@@ -35,4 +38,14 @@ func Sanitize(s string) string {
 		}
 		return r
 	}, s)
+}
+
+// ValidHost returns h if it is a plain hostname and "" otherwise. An odd
+// _HOSTNAME must not reject an otherwise verified event, so callers report it
+// as unknown instead.
+func ValidHost(h string) string {
+	if !hostRE.MatchString(h) {
+		return ""
+	}
+	return h
 }

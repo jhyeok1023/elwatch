@@ -10,6 +10,7 @@ import (
 	"github.com/jhyeok1023/elwatch/internal/notify"
 	"github.com/jhyeok1023/elwatch/internal/secupdate"
 	"github.com/jhyeok1023/elwatch/internal/sshlogin"
+	"github.com/jhyeok1023/elwatch/internal/unitfail"
 )
 
 const unknownHost = "알 수 없음"
@@ -18,6 +19,9 @@ const unknownHost = "알 수 없음"
 // sshd's own 1024-byte log buffer, so genuine messages are not cut and the
 // client address at their end stays visible.
 const maxRawSSHRunes = 1024
+
+// maxRawUnitFailureRunes bounds the systemd message copied into an alert.
+const maxRawUnitFailureRunes = 1024
 
 // urlUserinfoRE matches the credentials part of a URL. It is greedy because an
 // unescaped password may itself contain an at sign.
@@ -57,6 +61,40 @@ func rawSSHMessage(e journal.Entry) notify.Message {
 		Severity:     notify.SeverityWarning,
 		Fields:       []notify.Field{{Name: "호스트", Value: host, Short: true}},
 		Body:         truncateRunes(journal.Sanitize(e.Fields["MESSAGE"]), maxRawSSHRunes),
+		Preformatted: true,
+		Time:         e.Realtime,
+	}
+}
+
+func unitFailureMessage(ev unitfail.Event) notify.Message {
+	host := ev.Host
+	if host == "" {
+		host = unknownHost
+	}
+	return notify.Message{
+		Title:    "systemd 유닛 실패",
+		Severity: notify.SeverityWarning,
+		Fields: []notify.Field{
+			{Name: "호스트", Value: host, Short: true},
+			{Name: "유닛", Value: ev.Unit, Short: true, Literal: true},
+			{Name: "결과", Value: ev.Result, Short: true, Literal: true},
+		},
+		Time: ev.Time,
+	}
+}
+
+// rawUnitFailureMessage reports a unit failure whose fields could not be
+// validated. The source of e must already be verified.
+func rawUnitFailureMessage(e journal.Entry) notify.Message {
+	host := journal.ValidHost(e.Fields["_HOSTNAME"])
+	if host == "" {
+		host = unknownHost
+	}
+	return notify.Message{
+		Title:        "유닛 실패 알림: 형식 확인 필요",
+		Severity:     notify.SeverityWarning,
+		Fields:       []notify.Field{{Name: "호스트", Value: host, Short: true}},
+		Body:         truncateRunes(journal.Sanitize(e.Fields["MESSAGE"]), maxRawUnitFailureRunes),
 		Preformatted: true,
 		Time:         e.Realtime,
 	}

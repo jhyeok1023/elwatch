@@ -13,6 +13,7 @@ import (
 
 	"github.com/jhyeok1023/elwatch/internal/secupdate"
 	"github.com/jhyeok1023/elwatch/internal/sshlogin"
+	"github.com/jhyeok1023/elwatch/internal/unitfail"
 )
 
 const (
@@ -40,6 +41,7 @@ type Config struct {
 
 	SSH       sshlogin.Config
 	SecUpdate secupdate.Config
+	UnitFail  unitfail.Config
 	LogLevel  slog.Level
 }
 
@@ -49,6 +51,7 @@ func Load(getenv func(string) string) (Config, error) {
 	cfg := Config{
 		SSH:       sshlogin.DefaultConfig(),
 		SecUpdate: secupdate.DefaultConfig(),
+		UnitFail:  unitfail.DefaultConfig(),
 	}
 
 	var err error
@@ -79,6 +82,14 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 	if cfg.SecUpdate.Comms, err = listVar(getenv, "ELWATCH_SECUPDATE_COMMS", cfg.SecUpdate.Comms, false); err != nil {
 		return Config{}, err
+	}
+	if cfg.UnitFail.Ignore, err = listVar(getenv, "ELWATCH_UNITFAIL_IGNORE", cfg.UnitFail.Ignore, false); err != nil {
+		return Config{}, err
+	}
+	for _, name := range cfg.UnitFail.Ignore {
+		if err := unitfail.CheckUnitName(name); err != nil {
+			return Config{}, fmt.Errorf("config: ELWATCH_UNITFAIL_IGNORE: %w", err)
+		}
 	}
 
 	if cfg.LogLevel, err = levelVar(getenv, "ELWATCH_LOG_LEVEL"); err != nil {

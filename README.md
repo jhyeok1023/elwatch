@@ -10,7 +10,7 @@ RHEL 계열 서버용 보안 알림 에이전트
 - [x] SSH 접속 알림
 - [x] 보안 업데이트 알림 (dnf)
 - [ ] restic 백업 알림
-- [ ] systemd unit 실패 알림
+- [x] systemd unit 실패 알림
 - [ ] 설정 변조 알림
 - [ ] 사용자 생성 알림
 - [ ] YAML로 설정파일 구성
