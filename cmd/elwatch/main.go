@@ -1,5 +1,6 @@
 // Command elwatch watches the host systemd journal for SSH logins and
-// dnf-automatic security update reports and sends them to Discord.
+// dnf-automatic security update reports and sends them to Discord. It also
+// sends a heartbeat to Healthchecks.io.
 package main
 
 import (
@@ -14,6 +15,7 @@ import (
 
 	"github.com/jhyeok1023/elwatch/internal/agent"
 	"github.com/jhyeok1023/elwatch/internal/config"
+	"github.com/jhyeok1023/elwatch/internal/heartbeat"
 	"github.com/jhyeok1023/elwatch/internal/journal"
 	"github.com/jhyeok1023/elwatch/internal/notify/discord"
 	"github.com/jhyeok1023/elwatch/internal/secupdate"
@@ -43,6 +45,14 @@ func run() error {
 	notifier, err := discord.New(webhookURL)
 	if err != nil {
 		return fmt.Errorf("create Discord notifier: %w", err)
+	}
+	heartbeatURL, err := config.ReadHeartbeatURL(cfg.HeartbeatURLFile)
+	if err != nil {
+		return fmt.Errorf("read heartbeat URL: %w", err)
+	}
+	beat, err := heartbeat.New(heartbeatURL)
+	if err != nil {
+		return fmt.Errorf("create heartbeat client: %w", err)
 	}
 	collector, err := secupdate.NewCollector(cfg.SecUpdate)
 	if err != nil {
@@ -76,7 +86,7 @@ func run() error {
 	defer stop()
 
 	logger.Info("elwatch started", "journal_dir", cfg.JournalDir, "resumed", resumed)
-	a := agent.New(sshlogin.NewParser(cfg.SSH), collector, reader, store, store, notifier, logger)
+	a := agent.New(sshlogin.NewParser(cfg.SSH), collector, reader, store, store, notifier, logger, agent.WithHeartbeat(beat))
 	if err := a.Run(ctx); err != nil {
 		return fmt.Errorf("run agent: %w", err)
 	}

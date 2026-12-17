@@ -16,11 +16,12 @@ import (
 )
 
 const (
-	defaultJournalDir  = "/var/log/journal"
-	defaultStateDir    = "/var/lib/elwatch"
-	defaultWebhookFile = "/run/elwatch/discord-webhook"
+	defaultJournalDir       = "/var/log/journal"
+	defaultStateDir         = "/var/lib/elwatch"
+	defaultWebhookFile      = "/run/elwatch/discord-webhook"
+	defaultHeartbeatURLFile = "/run/elwatch/heartbeat-url"
 
-	maxWebhookFileSize = 4 << 10
+	maxSecretFileSize = 4 << 10
 )
 
 // Config is the agent configuration.
@@ -32,6 +33,10 @@ type Config struct {
 	// URL itself is never part of the configuration so that it cannot leak
 	// through logging of the Config.
 	DiscordWebhookFile string
+
+	// HeartbeatURLFile is the path of the file holding the Healthchecks.io
+	// ping URL, which is a secret like the webhook URL.
+	HeartbeatURLFile string
 
 	SSH       sshlogin.Config
 	SecUpdate secupdate.Config
@@ -54,6 +59,9 @@ func Load(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	if cfg.DiscordWebhookFile, err = pathVar(getenv, "ELWATCH_DISCORD_WEBHOOK_FILE", defaultWebhookFile); err != nil {
+		return Config{}, err
+	}
+	if cfg.HeartbeatURLFile, err = pathVar(getenv, "ELWATCH_HEARTBEAT_URL_FILE", defaultHeartbeatURLFile); err != nil {
 		return Config{}, err
 	}
 
@@ -83,24 +91,37 @@ func Load(getenv func(string) string) (Config, error) {
 // are read and surrounding whitespace is removed. Errors never include the
 // file contents.
 func ReadWebhookURL(path string) (string, error) {
+	return readSecretFile(path, "webhook")
+}
+
+// ReadHeartbeatURL reads the heartbeat ping URL from the file at path. At most
+// 4 KiB are read and surrounding whitespace is removed. Errors never include
+// the file contents.
+func ReadHeartbeatURL(path string) (string, error) {
+	return readSecretFile(path, "heartbeat")
+}
+
+// readSecretFile reads a single-value secret file. what names the secret in
+// error messages.
+func readSecretFile(path, what string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", fmt.Errorf("config: open webhook file: %w", err)
+		return "", fmt.Errorf("config: open %s file: %w", what, err)
 	}
 	defer f.Close()
 
-	data, err := io.ReadAll(io.LimitReader(f, maxWebhookFileSize+1))
+	data, err := io.ReadAll(io.LimitReader(f, maxSecretFileSize+1))
 	if err != nil {
-		return "", fmt.Errorf("config: read webhook file %q: %w", path, err)
+		return "", fmt.Errorf("config: read %s file %q: %w", what, path, err)
 	}
-	if len(data) > maxWebhookFileSize {
-		return "", fmt.Errorf("config: webhook file %q exceeds %d bytes", path, maxWebhookFileSize)
+	if len(data) > maxSecretFileSize {
+		return "", fmt.Errorf("config: %s file %q exceeds %d bytes", what, path, maxSecretFileSize)
 	}
-	url := strings.TrimSpace(string(data))
-	if url == "" {
-		return "", fmt.Errorf("config: webhook file %q is empty", path)
+	value := strings.TrimSpace(string(data))
+	if value == "" {
+		return "", fmt.Errorf("config: %s file %q is empty", what, path)
 	}
-	return url, nil
+	return value, nil
 }
 
 func pathVar(getenv func(string) string, name, def string) (string, error) {

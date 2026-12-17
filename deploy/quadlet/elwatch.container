@@ -30,10 +30,12 @@ Volume=elwatch-state.volume:/var/lib/elwatch:U,Z
 # Not under /run/secrets: podman mounts that directory itself for RHEL-based
 # images, and with ReadOnly=true a secret cannot be placed inside it.
 Secret=elwatch-discord-webhook,type=mount,uid=10001,gid=10001,mode=0400,target=/run/elwatch/discord-webhook
+Secret=elwatch-heartbeat-url,type=mount,uid=10001,gid=10001,mode=0400,target=/run/elwatch/heartbeat-url
 
 Environment=ELWATCH_JOURNAL_DIR=/var/log/journal
 Environment=ELWATCH_STATE_DIR=/var/lib/elwatch
 Environment=ELWATCH_DISCORD_WEBHOOK_FILE=/run/elwatch/discord-webhook
+Environment=ELWATCH_HEARTBEAT_URL_FILE=/run/elwatch/heartbeat-url
 Environment=ELWATCH_LOG_LEVEL=info
 
 [Service]

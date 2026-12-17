@@ -22,6 +22,15 @@ const (
 	initialBackoff      = time.Second
 	maxBackoff          = time.Minute
 
+	// heartbeatInterval is the shortest time between heartbeat requests. It
+	// matches the period of the check and stays well under the service's
+	// limit of five requests per minute.
+	heartbeatInterval = time.Minute
+	// stalledAfter is how long delivery of one notification must keep failing
+	// before a failure is signalled, so that a brief outage does not cause a
+	// down and up alert pair.
+	stalledAfter = time.Minute
+
 	// reminderInterval is how long an unchanged update list stays silent. It
 	// is half a day short of a week because the start of the daily dnf run is
 	// randomized, and a run slightly early on day 7 must not slip to day 8.
@@ -94,6 +103,14 @@ type Agent struct {
 	tickInterval time.Duration
 	now          func() time.Time
 	sleep        func(ctx context.Context, d time.Duration) error
+	heartbeat    Heartbeat
+
+	// lastHeartbeat is the time of the last heartbeat attempt, whether it
+	// succeeded or not.
+	lastHeartbeat time.Time
+	// failSignalled records that a failure signal is outstanding, so that the
+	// next delivered notification, even a later one, sends a ping at once.
+	failSignalled bool
 
 	// unsaved is the cursor of the latest processed entry that has not been
 	// saved yet.
@@ -150,6 +167,10 @@ func (a *Agent) Run(ctx context.Context) error {
 	ticker := time.NewTicker(a.tickInterval)
 	defer ticker.Stop()
 
+	// The first ping waits a full interval, so that an agent that keeps failing
+	// and being restarted does not look healthy.
+	a.lastHeartbeat = a.now()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -167,6 +188,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			if ctx.Err() == nil {
 				a.saveCursor()
 			}
+			a.tickHeartbeat(ctx)
 		}
 	}
 }

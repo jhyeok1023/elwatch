@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/jhyeok1023/elwatch/internal/notify"
 	"github.com/jhyeok1023/elwatch/internal/notify/discord"
@@ -22,13 +23,18 @@ func (a *Agent) send(ctx context.Context, m notify.Message) bool {
 
 	backoff := initialBackoff
 	rejections := 0
+	var firstFailure time.Time
 	for attempt := 1; ; attempt++ {
 		err := a.notifier.Notify(ctx, m)
 		if err == nil {
+			a.signalRecovered(ctx)
 			return true
 		}
 		if ctx.Err() != nil {
 			return false
+		}
+		if firstFailure.IsZero() {
+			firstFailure = a.now()
 		}
 		if isMessageRejection(err) {
 			rejections++
@@ -44,6 +50,7 @@ func (a *Agent) send(ctx context.Context, m notify.Message) bool {
 			delay = min(rl.RetryAfter, maxBackoff)
 		}
 		a.logger.Warn("send notification failed, retrying", "title", m.Title, "attempt", attempt, "delay", delay.String(), "err", err)
+		a.signalStalled(ctx, firstFailure)
 		if a.sleep(ctx, delay) != nil {
 			return false
 		}
