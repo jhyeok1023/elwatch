@@ -17,7 +17,7 @@ RHEL 계열 서버용 보안 알림 에이전트
 
 ### 알림 플랫폼
 
-- [ ] 에이전트 heartbeat (custom)
+- [x] 에이전트 heartbeat (Healthchecks.io)
 - [x] Discord
 
 ## 지원 플랫폼

@@ -1,4 +1,4 @@
-# 0010. systemd 유닛 실패를 PID 1의 journal 엔트리로 감지
+# 0011. systemd 유닛 실패를 PID 1의 journal 엔트리로 감지
 
 - Status: accepted
 - Date: 2026-12-17

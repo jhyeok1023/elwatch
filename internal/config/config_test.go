@@ -26,6 +26,7 @@ func TestLoadDefaults(t *testing.T) {
 		JournalDir:         "/var/log/journal",
 		StateDir:           "/var/lib/elwatch",
 		DiscordWebhookFile: "/run/elwatch/discord-webhook",
+		HeartbeatURLFile:   "/run/elwatch/heartbeat-url",
 		SSH:                sshlogin.DefaultConfig(),
 		SecUpdate:          secupdate.DefaultConfig(),
 		UnitFail:           unitfail.DefaultConfig(),
@@ -41,6 +42,7 @@ func TestLoadOverrides(t *testing.T) {
 		"ELWATCH_JOURNAL_DIR":          "/j",
 		"ELWATCH_STATE_DIR":            "/s",
 		"ELWATCH_DISCORD_WEBHOOK_FILE": "/w",
+		"ELWATCH_HEARTBEAT_URL_FILE":   "/h",
 		"ELWATCH_SSH_UNITS":            "sshd.service, ssh.service",
 		"ELWATCH_SSH_COMMS":            "sshd",
 		"ELWATCH_SSH_EXES":             "/usr/sbin/sshd",
@@ -52,8 +54,8 @@ func TestLoadOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if got.JournalDir != "/j" || got.StateDir != "/s" || got.DiscordWebhookFile != "/w" {
-		t.Errorf("paths = %q %q %q", got.JournalDir, got.StateDir, got.DiscordWebhookFile)
+	if got.JournalDir != "/j" || got.StateDir != "/s" || got.DiscordWebhookFile != "/w" || got.HeartbeatURLFile != "/h" {
+		t.Errorf("paths = %q %q %q %q", got.JournalDir, got.StateDir, got.DiscordWebhookFile, got.HeartbeatURLFile)
 	}
 	if want := []string{"sshd.service", "ssh.service"}; !reflect.DeepEqual(got.SSH.Units, want) {
 		t.Errorf("SSH.Units = %v, want %v", got.SSH.Units, want)
@@ -96,7 +98,7 @@ func TestLoadInvalid(t *testing.T) {
 
 func TestLoadPathErrorHidesValue(t *testing.T) {
 	const url = "https://discord.com/api/webhooks/1/secret-token"
-	for _, name := range []string{"ELWATCH_DISCORD_WEBHOOK_FILE", "ELWATCH_STATE_DIR", "ELWATCH_SSH_EXES", "ELWATCH_UNITFAIL_IGNORE"} {
+	for _, name := range []string{"ELWATCH_DISCORD_WEBHOOK_FILE", "ELWATCH_HEARTBEAT_URL_FILE", "ELWATCH_STATE_DIR", "ELWATCH_SSH_EXES", "ELWATCH_UNITFAIL_IGNORE"} {
 		t.Run(name, func(t *testing.T) {
 			_, err := Load(env(map[string]string{name: url}))
 			if err == nil {
@@ -138,6 +140,39 @@ func TestReadWebhookURL(t *testing.T) {
 		t.Error("empty file accepted")
 	}
 	if _, err := ReadWebhookURL(filepath.Join(dir, "missing")); err == nil {
+		t.Error("missing file accepted")
+	}
+}
+
+func TestReadHeartbeatURL(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	got, err := ReadHeartbeatURL(write("ok", "  https://hc-ping.com/uuid\n"))
+	if err != nil || got != "https://hc-ping.com/uuid" {
+		t.Errorf("ReadHeartbeatURL = %q, %v", got, err)
+	}
+
+	secret := "https://secret.example/" + strings.Repeat("x", 5000)
+	if _, err := ReadHeartbeatURL(write("big", secret)); err == nil {
+		t.Error("oversized file accepted")
+	} else if strings.Contains(err.Error(), "secret.example") {
+		t.Errorf("error leaks contents: %v", err)
+	}
+
+	_, err = ReadHeartbeatURL(write("empty", " \n"))
+	if err == nil {
+		t.Error("empty file accepted")
+	} else if !strings.Contains(err.Error(), "heartbeat") {
+		t.Errorf("error %q does not mention heartbeat", err)
+	}
+	if _, err := ReadHeartbeatURL(filepath.Join(dir, "missing")); err == nil {
 		t.Error("missing file accepted")
 	}
 }

@@ -86,9 +86,28 @@ sudo bash -c 'read -rsp "Discord webhook URL: " url; echo; printf "%s" "$url" | 
 
 교체할 때는 `podman secret create --replace`를 쓴다. secret 값은 저장소나 quadlet 파일에 넣지 않는다.
 
-## 4. quadlet 설치와 시작
+## 4. Healthchecks.io 체크와 heartbeat secret 생성
 
-먼저 7.1의 SELinux 정책을 적용한다. 정책 없이 시작하면 journal을 열지 못해 종료한다.
+에이전트는 시작하고 1분이 지난 뒤부터 1분마다 Healthchecks.io에 ping을 보내고(ADR 0010), 알림 전송이 1분 넘게 막히면 `/fail`을 보낸다. ELWatch의 Discord 웹훅이 막혀도 알려야 하므로 알림 채널은 웹훅이 아닌 것(예: 이메일)으로 정한다.
+
+1. Healthchecks.io에서 체크를 만든다. Period는 1분, Grace는 5분으로 둔다.
+2. 체크 설정에서 "Only POST"를 켠다.
+3. 알림 채널(이메일 등)을 체크에 연결한다. ELWatch의 Discord 웹훅은 쓰지 않는다.
+4. 체크의 ping URL로 secret을 만든다. 3장과 같은 방법으로 입력받는다.
+
+```sh
+sudo bash -c 'read -rsp "Healthchecks.io ping URL: " url; echo; printf "%s" "$url" | podman secret create elwatch-heartbeat-url -; unset url'
+```
+
+ping URL은 인증 없이 쓸 수 있는 비밀 값이다. 저장소나 quadlet 파일에 넣지 않고, 교체할 때는 `podman secret create --replace`를 쓴다. 이 secret이 없거나 비어 있으면 에이전트는 시작하지 않는다.
+
+- 정상 종료할 때는 신호를 보내지 않는다. 재시작은 grace 안에 끝나므로 알림이 오지 않는다.
+- 계획된 점검 전에는 대시보드에서 체크를 pause한다. 점검 뒤 에이전트의 다음 ping이 체크를 up으로 되돌린다.
+- 알림 전송이 첫 실패 후 1분 넘게 막히면 막힌 동안 1분마다 `/fail`을 보낸다. 전송이 복구되면 바로 ping을 보낸다.
+
+## 5. quadlet 설치와 시작
+
+먼저 8.1의 SELinux 정책을 적용한다. 정책 없이 시작하면 journal을 열지 못해 종료한다.
 
 ```sh
 sudo install -m 0644 deploy/quadlet/elwatch.container deploy/quadlet/elwatch-state.volume /etc/containers/systemd/
@@ -104,7 +123,7 @@ sudo systemctl start elwatch.service
 sudo /usr/libexec/podman/quadlet -dryrun
 ```
 
-## 5. 로그 확인
+## 6. 로그 확인
 
 ```sh
 sudo systemctl status elwatch.service
@@ -117,7 +136,9 @@ sudo journalctl -u elwatch.service -f
 sudo systemctl restart elwatch.service
 ```
 
-## 6. 설계 메모
+알림 전송이 1분 넘게 막히면 에이전트가 Healthchecks.io에 `/fail`을 보내고, 체크에 연결한 채널로 알림이 온다 (ADR 0010 참고). heartbeat 전송이 실패하면 `send heartbeat failed` 경고가 남는다. 상태 코드 404는 ping URL이 잘못되었다는 뜻이며, 4장의 방법으로 secret을 교체한 뒤 서비스를 재시작한다.
+
+## 7. 설계 메모
 
 ### 상태 볼륨의 `:U,Z`
 
@@ -132,7 +153,7 @@ sudo systemctl restart elwatch.service
 
 ### 유닛 실패 알림
 
-systemd 유닛이 실패하면 PID 1이 남기는 journal 엔트리(`MESSAGE_ID=d9b373ed...`, "Failed with result")로 감지한다 (ADR 0010). `init.scope`는 이미 읽고 있으므로 권한, 마운트, SELinux 규칙을 추가하지 않는다. 출처가 PID 1이 아닌 엔트리는 알리지 않고 `possible spoofed unit failure log` 경고만 남긴다.
+systemd 유닛이 실패하면 PID 1이 남기는 journal 엔트리(`MESSAGE_ID=d9b373ed...`, "Failed with result")로 감지한다 (ADR 0011). `init.scope`는 이미 읽고 있으므로 권한, 마운트, SELinux 규칙을 추가하지 않는다. 출처가 PID 1이 아닌 엔트리는 알리지 않고 `possible spoofed unit failure log` 경고만 남긴다.
 
 알리지 않을 유닛은 quadlet의 `Environment=`에 이름 그대로(완전 일치, 템플릿 인스턴스는 각각) 쉼표로 적는다.
 
@@ -140,7 +161,7 @@ systemd 유닛이 실패하면 PID 1이 남기는 journal 엔트리(`MESSAGE_ID=
 Environment=ELWATCH_UNITFAIL_IGNORE=packagekit.service,getty@tty1.service
 ```
 
-같은 유닛의 실패는 마지막으로 알린 실패로부터 10분 안이면 알리지 않고 `unit failure suppressed`로 로그에만 남긴다 (ADR 0011). 이 기록은 메모리에만 있다.
+같은 유닛의 실패는 마지막으로 알린 실패로부터 10분 안이면 알리지 않고 `unit failure suppressed`로 로그에만 남긴다 (ADR 0012). 이 기록은 메모리에만 있다.
 
 ### journal은 재레이블하지 않는다
 
@@ -150,13 +171,13 @@ Environment=ELWATCH_UNITFAIL_IGNORE=packagekit.service,getty@tty1.service
 
 `type=mount,uid=10001,gid=10001,mode=0400,target=...`을 쓴다. `quadlet -dryrun`이 이 값을 그대로 `podman run --secret`에 전달함을 확인했다.
 
-## 7. SELinux 정책
+## 8. SELinux 정책
 
 SELinux는 Enforcing을 전제로 한다. 에이전트는 SELinux 설정을 스스로 바꾸지 않는다. `setenforce 0`, permissive/disabled 전환, `chcon`, journal 재레이블, `label=disable`은 해결책이 아니다.
 
 기본 컨테이너 타입(`container_t`)은 호스트 journal(`var_log_t`)을 읽지 못하고, 이 거부는 dontaudit 규칙 때문에 AVC로 남지 않는다. 그래서 이 컨테이너 전용 타입 `elwatch.process`를 정의한 정책 `deploy/selinux/elwatch.cil`을 쓴다. Rocky Linux 10.3에서 udica 0.2.8로 생성해 검토했고, 호스트에서 확인한 AVC 거부에 맞춰 수정했다. 변경 내용은 파일 머리 주석에 있다.
 
-### 7.1 적용
+### 8.1 적용
 
 quadlet을 시작하기 전에 한 번 적용한다. udica의 기본 템플릿이 필요하다.
 
@@ -168,13 +189,13 @@ sudo semodule -l | grep -E '^(elwatch|base_container)$'
 
 `deploy/quadlet/elwatch.container`에는 `SecurityLabelType=elwatch.process`가 이미 들어 있다.
 
-### 7.2 허용 범위
+### 8.2 허용 범위
 
 - `var_log_t`: 디렉터리와 파일 읽기, 파일 mmap(libsystemd), 디렉터리 inotify 감시. 쓰기·생성·삭제는 없다. 마운트가 `/var/log/journal`뿐이라 다른 로그에는 닿지 않는다.
 - `container_file_t`: 상태 볼륨과 secret 읽기·쓰기. 기본 템플릿의 `mcs_constrained_type` 때문에 이 컨테이너의 MCS 카테고리가 붙은 파일로 제한된다.
-- `http_port_t` `name_connect`: Discord 웹훅 HTTPS 연결. `http_port_t`에 묶인 다른 포트(80, 8443 등)도 SELinux상 허용되지만 프로그램은 https 웹훅 URL만 받는다. listen/bind는 허용하지 않는다.
+- `http_port_t` `name_connect`: Discord 웹훅과 Healthchecks.io heartbeat(`hc-ping.com:443`)의 HTTPS 연결. `http_port_t`에 묶인 다른 포트(80, 8443 등)도 SELinux상 허용되지만 프로그램은 https 웹훅 URL과 https ping URL만 받는다. listen/bind는 허용하지 않는다.
 
-### 7.3 거부가 생길 때
+### 8.3 거부가 생길 때
 
 ```sh
 sudo ausearch -m AVC,USER_AVC -ts recent
@@ -183,7 +204,7 @@ sudo journalctl -u elwatch.service -n 50
 
 거부된 권한과 대상 타입을 확인한 뒤, 필요한 최소 규칙만 정책에 추가하고 검토 후 다시 적용한다. `audit2allow` 출력은 검토 전에 적용하지 않는다.
 
-### 7.4 되돌리기
+### 8.4 되돌리기
 
 ```sh
 sudo semodule -r elwatch
