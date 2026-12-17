@@ -7,17 +7,17 @@ ELWatch는 YAML 설정 파일로 동작을 정합니다. 환경변수(`ELWATCH_*
 설정은 kubectl 매니페스트와 같은 모양입니다.
 
 - 모든 문서는 `apiVersion: elwatch/v1alpha1`, `kind`, `spec`으로 구성됩니다. 기능 하나가 `kind` 하나입니다.
-- 한 파일에 `---`로 여러 문서를 적을 수 있고, `-f`로 파일 하나 또는 디렉터리를 넘깁니다 (`kubectl apply -f`와 같습니다).
+- 설정은 YAML 파일 하나이고, 그 안에 `---`로 여러 문서를 적습니다. `-f`로 그 파일을 넘깁니다.
 - `elwatch validate`는 실행 없이 설정만 검증합니다 (`kubectl apply --dry-run`에 해당합니다).
-- 비밀 값은 YAML에 적지 않고 podman secret의 이름만 적습니다 (`secretKeyRef`와 같습니다). quadlet의 `Secret=` 줄이 secret을 컨테이너에 마운트하고(kubelet의 역할), 에이전트는 마운트된 파일을 읽습니다. 에이전트는 podman 소켓에 접근하지 않습니다.
+- 비밀 값은 YAML에 적지 않습니다. quadlet의 `Secret=` 줄이 podman secret을 고정 경로에 마운트하고, 에이전트는 그 파일을 읽습니다 (아래 "secret 파일" 참고). 에이전트는 podman 소켓에 접근하지 않습니다.
 
 ## 파일 위치와 -f 규칙
 
-기본 경로는 `/etc/elwatch`(디렉터리)입니다. `-f PATH`로 바꿀 수 있고 `PATH`는 파일 또는 디렉터리입니다.
+기본 경로는 `/etc/elwatch/elwatch.yaml`입니다. `-f FILE`로 바꿀 수 있습니다.
 
-- 디렉터리를 주면 바로 아래의 `*.yaml`, `*.yml` 파일만 이름순으로 읽습니다. 숨김 파일과 하위 디렉터리는 무시합니다. 읽을 파일이 없으면 에러입니다.
-- 파일 하나는 64 KiB까지입니다.
-- `---`만 있는 빈 문서는 건너뜁니다.
+- `FILE`은 파일 하나입니다. 디렉터리를 주면 에러입니다.
+- 파일은 64 KiB까지입니다.
+- 빈 문서(`---`만 있거나 주석만 있는 문서)와 null 문서(`--- ~`, `null`)는 건너뜁니다.
 
 ## 전체 예시
 
@@ -33,13 +33,9 @@ spec:
 ---
 apiVersion: elwatch/v1alpha1
 kind: DiscordNotifier
-spec:
-  webhookURLSecret: elwatch-discord-webhook
 ---
 apiVersion: elwatch/v1alpha1
 kind: Heartbeat
-spec:
-  pingURLSecret: elwatch-heartbeat-url
 ---
 apiVersion: elwatch/v1alpha1
 kind: SSHLoginAlert
@@ -97,15 +93,11 @@ spec:
 
 ### DiscordNotifier
 
-| 필드 | 기본값 | 설명 |
-|---|---|---|
-| `webhookURLSecret` | `elwatch-discord-webhook` | 웹훅 URL을 담은 podman secret의 이름입니다. |
+필드가 없습니다. `spec`은 생략하거나 `{}`로 둡니다. 웹훅 URL은 `/run/elwatch/secrets/discord-webhook`에서 읽습니다.
 
 ### Heartbeat
 
-| 필드 | 기본값 | 설명 |
-|---|---|---|
-| `pingURLSecret` | `elwatch-heartbeat-url` | Healthchecks.io ping URL을 담은 podman secret의 이름입니다. |
+필드가 없습니다. `spec`은 생략하거나 `{}`로 둡니다. 문서가 있으면 heartbeat를 켜고, Healthchecks.io ping URL을 `/run/elwatch/secrets/heartbeat-url`에서 읽습니다.
 
 ### SSHLoginAlert
 
@@ -136,57 +128,59 @@ spec:
 - 알림 kind(`SSHLoginAlert`, `SecurityUpdateAlert`, `UnitFailureAlert`)가 하나도 없으면 감시할 것이 없으므로 에러입니다.
 - `Heartbeat` 문서를 지우면 quadlet의 heartbeat `Secret=` 줄도 지울 수 있습니다.
 
-## secret 참조
+## secret 파일
 
-YAML에는 podman secret의 이름만 적습니다. 에이전트는 `/run/elwatch/secrets/<이름>` 파일을 읽습니다. 이 파일은 quadlet의 `Secret=` 줄이 만듭니다.
+secret 파일 경로는 고정이며 YAML에 적지 않습니다. quadlet의 `Secret=` 줄이 podman secret을 이 경로에 마운트합니다.
+
+| 용도 | 컨테이너 안 경로 | podman secret 이름 |
+|---|---|---|
+| Discord 웹훅 URL | `/run/elwatch/secrets/discord-webhook` | `elwatch-discord-webhook` |
+| Healthchecks.io ping URL | `/run/elwatch/secrets/heartbeat-url` | `elwatch-heartbeat-url` |
 
 ```ini
-Secret=elwatch-discord-webhook,type=mount,uid=10001,gid=10001,mode=0400,target=/run/elwatch/secrets/elwatch-discord-webhook
+Secret=elwatch-discord-webhook,type=mount,uid=10001,gid=10001,mode=0400,target=/run/elwatch/secrets/discord-webhook
 ```
 
-`target`의 마지막 경로 요소는 YAML의 secret 이름과 같아야 합니다. 기본 이름을 바꾸면 YAML, `Secret=` 줄, `podman secret create` 이름을 함께 바꿔 주십시오. secret 이름 자리에 URL을 잘못 붙여 넣어도 값이 새지 않도록, 에러 메시지에는 이름 대신 허용되지 않는 문자의 위치만 나옵니다. secret 값은 에러와 로그에 나오지 않습니다.
+podman secret 이름을 바꾸면 `Secret=` 줄의 첫 값만 바꿉니다. `target`은 바꾸지 않습니다. secret 값은 에러와 로그에 나오지 않습니다.
 
 ## 검증 규칙
 
-- `apiVersion`은 `elwatch/v1alpha1`이어야 합니다. 모르는 `kind`, 모르는 키, 중복 키는 에러입니다.
-- 같은 `kind`가 두 번 나오면 에러입니다. 다른 파일에 나와도 마찬가지입니다.
+- `apiVersion`은 `elwatch/v1alpha1`이어야 합니다. 모르는 `kind`, 모르는 키(최상위와 `spec` 모두), 중복 키는 에러입니다.
+- 같은 `kind`가 두 번 나오면 에러입니다.
 - `units`, `comms`, `exes`는 빈 리스트일 수 없고, 항목은 비어 있지 않아야 하며 제어 문자를 포함할 수 없습니다.
 - 경로(`journalDir`, `stateDir`, `exes` 항목)는 절대 경로이고 제어 문자를 포함할 수 없습니다.
 - `ignore` 항목은 올바른 systemd 유닛 이름이어야 합니다.
-- secret 이름은 `^[A-Za-z0-9][A-Za-z0-9._-]*$`이고 253자 이하입니다.
-- YAML 구문 에러에는 줄 번호가 포함됩니다.
+- 에러에는 필드 이름, 줄 번호, 허용되는 값이 나옵니다. 잘못 붙여 넣은 비밀 값이 로그에 남지 않도록 입력한 값과 키 이름은 나오지 않습니다.
 
 ## 명령
 
 ```text
-elwatch [run] [-f PATH]          에이전트 실행 (기본 -f /etc/elwatch)
-elwatch validate [-f PATH]       설정 검증
-elwatch config default           모든 kind를 기본값으로 출력
+elwatch [run] [-f FILE]          에이전트 실행 (기본 -f /etc/elwatch/elwatch.yaml)
+elwatch validate [-f FILE]       설정 검증
 ```
+
+모든 kind를 기본값으로 적은 기준 설정은 `deploy/config/elwatch.yaml`입니다.
 
 알 수 없는 명령은 사용법을 출력하고 종료 코드 2로 끝납니다.
 
 ### validate
 
-설정을 읽고 검증만 합니다. secret 파일은 열지 않으므로 secret이 없어도 실행할 수 있습니다. 성공하면 켜지는 기능을 나열하고 `configuration is valid`를 출력합니다. 실패하면 에러를 출력하고 종료 코드 1로 끝납니다.
+설정 파일의 구문과 내용만 검증합니다. secret 파일은 열지 않으므로 secret이 없어도 실행할 수 있습니다. 성공하면 켜지는 기능을 나열하고 `configuration is valid`를 출력합니다. 실패하면 에러를 출력하고 종료 코드 1로 끝납니다.
 
 ```sh
 elwatch validate -f deploy/config/elwatch.yaml
 ```
 
-컨테이너 이미지로 실행할 때는 설정 디렉터리를 읽기 전용으로 마운트합니다. `/etc/elwatch`는 `container_file_t`로 라벨링되어 있으므로 기본 `container_t` 타입으로도 읽을 수 있을 것으로 예상하지만, 호스트에서 확인하지는 않았습니다. 거부되면 `sudo ausearch -m AVC,USER_AVC -ts recent`로 확인해 주십시오.
+컨테이너 이미지로 실행할 때는 네트워크, capability, 쓰기 가능한 루트 파일시스템 없이 설정 디렉터리만 읽기 전용으로 마운트합니다.
 
 ```sh
-sudo podman run --rm -v /etc/elwatch:/etc/elwatch:ro ghcr.io/jhyeok1023/elwatch@sha256:<digest> validate
+sudo podman run --rm --network=none --cap-drop=all --read-only \
+  --security-opt=no-new-privileges \
+  -v /etc/elwatch:/etc/elwatch:ro \
+  ghcr.io/jhyeok1023/elwatch@sha256:<digest> validate
 ```
 
-### config default
-
-모든 kind를 기본값으로 담은 YAML을 출력합니다. 출력은 그대로 `validate`를 통과하고 모든 기능이 켜집니다.
-
-```sh
-sudo podman run --rm ghcr.io/jhyeok1023/elwatch@sha256:<digest> config default
-```
+이 명령은 기본 `container_t` 타입으로 실행되므로 서비스의 `elwatch.process`가 설정 파일을 읽을 수 있는지는 확인하지 않습니다. 그 확인은 서비스를 시작한 뒤 아래 "호스트 설치 절차"의 AVC 확인으로 합니다. `container_t`로 읽기가 거부되면 `sudo ausearch -m AVC,USER_AVC -ts recent`로 확인해 주십시오.
 
 ## 호스트 설치 절차
 
@@ -206,9 +200,17 @@ ls -Z /etc/elwatch
 
 `:Z` 대신 `semanage fcontext`를 쓰는 이유는 레이블이 `file_contexts` 규칙으로 저장되어 `restorecon`과 전체 재레이블(autorelabel) 뒤에도 유지되기 때문입니다. `:Z`는 파일의 xattr만 바꾸므로 `restorecon`이 되돌립니다 (ADR 0014 참고).
 
-`elwatch.cil`은 바꾸지 않습니다. 이 정책이 `container_file_t` 읽기를 이미 허용하고, MCS 카테고리가 없는 파일(`s0`)도 읽을 수 있을 것으로 봅니다. 이는 호스트에서 확인한 값이 아니므로 서비스를 시작한 뒤 AVC 거부가 없는지 확인해 주십시오.
+`elwatch.cil`은 바꾸지 않습니다. 이 정책이 `container_file_t` 읽기를 이미 허용하고, MCS 카테고리가 없는 파일(`s0`)도 읽을 수 있을 것으로 봅니다.
+
+### SELinux 판단과 확인되지 않은 점
+
+`container_file_t`, 레벨 `s0`인 `/etc/elwatch`는 SELinux 수준에서 다른 `container_t` 컨테이너도 읽고 쓸 수 있는 것으로 봅니다. 그런 컨테이너의 쓰기를 막는 것은 DAC(`root:root`, `0644`)와, 그 컨테이너가 `/etc/elwatch`를 마운트하는지 여부뿐입니다. 설정 파일을 바꾸거나 지우면 알림이 꺼질 수 있으므로, `/etc/elwatch`를 다른 컨테이너에 쓰기 가능하게 마운트하지 마십시오.
+
+이 판단과, `elwatch.process`가 `s0` 파일을 읽을 수 있는지는 호스트에서 확인하지 않았습니다. 아래 명령으로 확인해 주십시오(`sesearch`는 `setools-console` 패키지에 있습니다). 결과가 위 판단과 다르면 정책이나 라벨을 바꾸기 전에 결과를 기록하고 검토합니다.
 
 ```sh
+sudo sesearch -A -s container_t -t container_file_t -c file -p write
+sudo sesearch -A -s elwatch.process -t container_file_t -c file -p read
 sudo ausearch -m AVC,USER_AVC -ts recent
 ```
 
@@ -224,7 +226,10 @@ sudo restorecon -Rv /etc/elwatch
 설정은 에이전트가 시작할 때 한 번만 읽습니다. 파일을 고친 뒤 검증하고 재시작해 주십시오.
 
 ```sh
-sudo podman run --rm -v /etc/elwatch:/etc/elwatch:ro ghcr.io/jhyeok1023/elwatch@sha256:<digest> validate
+sudo podman run --rm --network=none --cap-drop=all --read-only \
+  --security-opt=no-new-privileges \
+  -v /etc/elwatch:/etc/elwatch:ro \
+  ghcr.io/jhyeok1023/elwatch@sha256:<digest> validate
 sudo systemctl restart elwatch.service
 ```
 
@@ -237,11 +242,20 @@ sudo systemctl restart elwatch.service
 | `ELWATCH_JOURNAL_DIR` | `Agent.spec.journalDir` |
 | `ELWATCH_STATE_DIR` | `Agent.spec.stateDir` |
 | `ELWATCH_LOG_LEVEL` | `Agent.spec.logLevel` |
-| `ELWATCH_DISCORD_WEBHOOK_FILE` | `DiscordNotifier.spec.webhookURLSecret` (파일 경로가 아니라 secret 이름입니다) |
-| `ELWATCH_HEARTBEAT_URL_FILE` | `Heartbeat.spec.pingURLSecret` (파일 경로가 아니라 secret 이름입니다) |
+| `ELWATCH_DISCORD_WEBHOOK_FILE` | `DiscordNotifier` 문서 (경로는 `/run/elwatch/secrets/discord-webhook`로 고정) |
+| `ELWATCH_HEARTBEAT_URL_FILE` | `Heartbeat` 문서 (경로는 `/run/elwatch/secrets/heartbeat-url`로 고정) |
 | `ELWATCH_SSH_UNITS` | `SSHLoginAlert.spec.units` |
 | `ELWATCH_SSH_COMMS` | `SSHLoginAlert.spec.comms` |
 | `ELWATCH_SSH_EXES` | `SSHLoginAlert.spec.exes` |
 | `ELWATCH_SECUPDATE_UNITS` | `SecurityUpdateAlert.spec.units` |
 | `ELWATCH_SECUPDATE_COMMS` | `SecurityUpdateAlert.spec.comms` |
 | `ELWATCH_UNITFAIL_IGNORE` | `UnitFailureAlert.spec.ignore` |
+
+## 디렉터리 설정과 secret 이름에서 옮기기
+
+설정 형식의 이전 버전(ADR 0013)에서 바뀐 점입니다 (ADR 0015).
+
+- 기본 경로가 `/etc/elwatch`(디렉터리)에서 `/etc/elwatch/elwatch.yaml`(파일)로 바뀝니다. 디렉터리에 파일을 나눠 두었다면 하나로 합칩니다. `-f`에 디렉터리를 주면 에러입니다.
+- `DiscordNotifier.spec.webhookURLSecret`과 `Heartbeat.spec.pingURLSecret`은 없어졌고, 남아 있으면 모르는 키로 에러입니다. 지워 주십시오.
+- quadlet의 `Secret=` target이 `/run/elwatch/secrets/discord-webhook`, `/run/elwatch/secrets/heartbeat-url`로 바뀝니다. `deploy/quadlet/elwatch.container`를 다시 설치합니다. podman secret 이름은 그대로입니다.
+- `config default` 명령은 없어졌습니다. 기준 설정은 `deploy/config/elwatch.yaml`입니다.

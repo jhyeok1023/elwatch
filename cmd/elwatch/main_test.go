@@ -116,7 +116,7 @@ func TestValidate(t *testing.T) {
 		wantStderr string
 	}{
 		{"valid", good, 0, "enabled features: UnitFailureAlert\nconfiguration is valid\n", ""},
-		{"invalid", good + "---\n" + header + "SSHLoginAlert\nspec:\n  exes: [sshd]\n", 1, "", "SSHLoginAlert: spec.exes[0]: path is not absolute"},
+		{"invalid", good + "---\n" + header + "SSHLoginAlert\nspec:\n  exes: [sshd]\n", 1, "", "SSHLoginAlert document at line 7: spec.exes[0]: path is not absolute"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -135,12 +135,15 @@ func TestValidateMissingFile(t *testing.T) {
 	}
 }
 
-func TestConfigDefaultRoundTrip(t *testing.T) {
-	code, defaults, stderr := cli("config", "default")
-	if code != 0 || stderr != "" {
-		t.Fatalf("config default = %d, %q", code, stderr)
+func TestValidateDirectory(t *testing.T) {
+	code, stdout, stderr := cli("validate", "-f", t.TempDir())
+	if code != 1 || stdout != "" || !strings.Contains(stderr, "is a directory") {
+		t.Errorf("validate = %d, %q, %q; want 1, empty stdout and a directory error", code, stdout, stderr)
 	}
-	code, stdout, stderr := cli("validate", "-f", writeConfig(t, defaults))
+}
+
+func TestValidateExample(t *testing.T) {
+	code, stdout, stderr := cli("validate", "-f", "../../deploy/config/elwatch.yaml")
 	want := "enabled features: SSHLoginAlert, SecurityUpdateAlert, UnitFailureAlert, Heartbeat\nconfiguration is valid\n"
 	if code != 0 || stdout != want || stderr != "" {
 		t.Errorf("validate = %d, %q, %q; want 0, %q", code, stdout, stderr, want)
@@ -149,13 +152,12 @@ func TestConfigDefaultRoundTrip(t *testing.T) {
 
 func TestUsageErrors(t *testing.T) {
 	tests := map[string][]string{
-		"unknown command":     {"frobnicate"},
-		"unknown flag":        {"validate", "-x"},
-		"unknown run flag":    {"run", "-x"},
-		"leading flag":        {"-x"},
-		"extra argument":      {"validate", "a", "b"},
-		"config without name": {"config"},
-		"config unknown name": {"config", "other"},
+		"unknown command":  {"frobnicate"},
+		"unknown flag":     {"validate", "-x"},
+		"unknown run flag": {"run", "-x"},
+		"leading flag":     {"-x"},
+		"extra argument":   {"validate", "a", "b"},
+		"removed config":   {"config", "default"},
 	}
 	for name, args := range tests {
 		t.Run(name, func(t *testing.T) {
