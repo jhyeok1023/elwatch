@@ -228,6 +228,7 @@ func TestCheckUnitName(t *testing.T) {
 		{"@.service.x", false},
 		{"getty@.service", false},
 		{"@.service", false},
+		{"@tty1.service", false},
 		{"a@b@c.service", false},
 		{"a@@.service", false},
 		{"a b.service", false},
