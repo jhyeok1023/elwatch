@@ -8,17 +8,15 @@ spec:
   journalDir: /var/log/journal
   stateDir: /var/lib/elwatch
 ---
-# The secret name must match the Secret= line in the quadlet file.
+# Reads the webhook URL from /run/elwatch/secrets/discord-webhook.
 apiVersion: elwatch/v1alpha1
 kind: DiscordNotifier
-spec:
-  webhookURLSecret: elwatch-discord-webhook
 ---
-# Remove this document (and its Secret= line) to disable heartbeat.
+# Reads the ping URL from /run/elwatch/secrets/heartbeat-url. Remove this
+# document (and the heartbeat Secret= line of the quadlet) to disable
+# heartbeat.
 apiVersion: elwatch/v1alpha1
 kind: Heartbeat
-spec:
-  pingURLSecret: elwatch-heartbeat-url
 ---
 apiVersion: elwatch/v1alpha1
 kind: SSHLoginAlert

@@ -84,7 +84,7 @@ URL이 셸 히스토리에 남지 않도록 프롬프트로 입력받아 stdin�
 sudo bash -c 'read -rsp "Discord webhook URL: " url; echo; printf "%s" "$url" | podman secret create elwatch-discord-webhook -; unset url'
 ```
 
-교체할 때는 `podman secret create --replace`를 쓴다. secret 값은 저장소나 quadlet 파일에 넣지 않는다. secret 이름을 바꾸면 설정 YAML의 `DiscordNotifier.spec.webhookURLSecret`과 quadlet의 `Secret=` target도 같은 이름으로 바꾼다 (docs/configuration.md 참고).
+교체할 때는 `podman secret create --replace`를 쓴다. secret 값은 저장소나 quadlet 파일에 넣지 않는다. 에이전트는 이 secret을 `/run/elwatch/secrets/discord-webhook`에서 읽는다. secret 이름을 바꾸면 quadlet `Secret=` 줄의 첫 값만 바꾸고 target은 그대로 둔다 (docs/configuration.md 참고).
 
 ## 4. Healthchecks.io 체크와 heartbeat secret 생성
 
@@ -99,7 +99,7 @@ sudo bash -c 'read -rsp "Discord webhook URL: " url; echo; printf "%s" "$url" | 
 sudo bash -c 'read -rsp "Healthchecks.io ping URL: " url; echo; printf "%s" "$url" | podman secret create elwatch-heartbeat-url -; unset url'
 ```
 
-ping URL은 인증 없이 쓸 수 있는 비밀 값이다. 저장소나 quadlet 파일에 넣지 않고, 교체할 때는 `podman secret create --replace`를 쓴다. 설정에 `Heartbeat` 문서가 있는데 이 secret이 없거나 비어 있으면 에이전트는 시작하지 않는다. heartbeat를 쓰지 않으려면 `Heartbeat` 문서와 quadlet의 해당 `Secret=` 줄을 지운다. secret 이름을 바꾸면 `Heartbeat.spec.pingURLSecret`과 `Secret=` target도 같은 이름으로 바꾼다.
+ping URL은 인증 없이 쓸 수 있는 비밀 값이다. 저장소나 quadlet 파일에 넣지 않고, 교체할 때는 `podman secret create --replace`를 쓴다. 설정에 `Heartbeat` 문서가 있는데 이 secret이 없거나 비어 있으면 에이전트는 시작하지 않는다. heartbeat를 쓰지 않으려면 `Heartbeat` 문서와 quadlet의 해당 `Secret=` 줄을 지운다.
 
 - 정상 종료할 때는 신호를 보내지 않는다. 재시작은 grace 안에 끝나므로 알림이 오지 않는다.
 - 계획된 점검 전에는 대시보드에서 체크를 pause한다. 점검 뒤 에이전트의 다음 ping이 체크를 up으로 되돌린다.
@@ -109,7 +109,7 @@ ping URL은 인증 없이 쓸 수 있는 비밀 값이다. 저장소나 quadlet 
 
 ### 5.1 설정 파일
 
-설정 형식과 필드는 [docs/configuration.md](configuration.md)에 있다. 예제 `deploy/config/elwatch.yaml`은 모든 기능을 기본값으로 켠다. 쓰지 않는 기능(예: heartbeat)의 문서는 지운다. 설정이 없으면 에이전트는 시작하지 않는다.
+설정은 `/etc/elwatch/elwatch.yaml` 파일 하나다. 형식과 필드는 [docs/configuration.md](configuration.md)에 있다. 기준 설정 `deploy/config/elwatch.yaml`은 모든 기능을 기본값으로 켠다. 쓰지 않는 기능(예: heartbeat)의 문서는 지운다. 설정이 없으면 에이전트는 시작하지 않는다.
 
 SELinux Enforcing을 전제로, 디렉터리를 `container_file_t`로 영구 라벨링한다 (ADR 0014). `:Z`, `chcon`, `setenforce 0`은 쓰지 않는다.
 
@@ -123,7 +123,18 @@ ls -Zd /etc/elwatch
 ls -Z /etc/elwatch
 ```
 
-설정을 고친 뒤에는 `sudo systemctl restart elwatch.service`로 재시작한다. 설정은 시작할 때만 읽는다.
+`/etc/elwatch`의 SELinux 라벨은 다른 컨테이너의 쓰기를 막지 않는 것으로 본다. 8.2의 `/etc/elwatch` 항목을 확인한다.
+
+설정을 고친 뒤에는 검증하고 `sudo systemctl restart elwatch.service`로 재시작한다. 설정은 시작할 때만 읽는다. 검증은 최소 권한으로 실행한다.
+
+```sh
+sudo podman run --rm --network=none --cap-drop=all --read-only \
+  --security-opt=no-new-privileges \
+  -v /etc/elwatch:/etc/elwatch:ro \
+  ghcr.io/jhyeok1023/elwatch@sha256:<digest> validate
+```
+
+`validate`는 설정 파일의 구문과 내용만 검사한다. 서비스 타입 `elwatch.process`가 설정 파일을 읽을 수 있는지는 확인하지 않는다.
 
 ### 5.2 quadlet 설치와 시작
 
@@ -200,7 +211,7 @@ spec:
 
 ### Secret 옵션
 
-`type=mount,uid=10001,gid=10001,mode=0400,target=/run/elwatch/secrets/<secret 이름>`을 쓴다. target의 이름은 설정 YAML의 secret 이름과 같아야 한다. `quadlet -dryrun`이 `type=mount,uid=10001,gid=10001,mode=0400,target=...` 형식을 그대로 `podman run --secret`에 전달함을 확인했다.
+`type=mount,uid=10001,gid=10001,mode=0400,target=...`을 쓴다. target은 에이전트가 읽는 고정 경로(`/run/elwatch/secrets/discord-webhook`, `/run/elwatch/secrets/heartbeat-url`)이며 바꾸지 않는다. `quadlet -dryrun`이 `type=mount,uid=10001,gid=10001,mode=0400,target=...` 형식을 그대로 `podman run --secret`에 전달함을 확인했다.
 
 ## 8. SELinux 정책
 
@@ -224,7 +235,15 @@ sudo semodule -l | grep -E '^(elwatch|base_container)$'
 
 - `var_log_t`: 디렉터리와 파일 읽기, 파일 mmap(libsystemd), 디렉터리 inotify 감시. 쓰기·생성·삭제는 없다. 마운트가 `/var/log/journal`뿐이라 다른 로그에는 닿지 않는다.
 - `container_file_t`: 상태 볼륨과 secret 읽기·쓰기. 기본 템플릿의 `mcs_constrained_type` 때문에 이 컨테이너의 MCS 카테고리가 붙은 파일로 제한된다. 카테고리가 없는 파일은 아래 `/etc/elwatch` 항목을 참고한다.
-- `/etc/elwatch`: 호스트 디렉터리를 `:ro`로 마운트한다. 파일은 `container_file_t`로 라벨링하며 읽기만 한다. `elwatch.cil`은 바꾸지 않았고, MCS 카테고리가 없는 파일을 읽을 수 있는지는 5.2의 AVC 확인으로 호스트에서 확인한다.
+- `/etc/elwatch`: 호스트 디렉터리를 `:ro`로 마운트한다. 파일은 `container_file_t`로 라벨링하며 elwatch는 읽기만 한다. `elwatch.cil`은 바꾸지 않았다.
+  - 라벨이 `container_file_t`, 레벨 `s0`이므로 SELinux 수준에서는 다른 `container_t` 컨테이너도 이 파일을 읽고 쓸 수 있는 것으로 본다. 그런 컨테이너의 쓰기를 막는 것은 DAC(`root:root`, `0644`)와 그 컨테이너가 `/etc/elwatch`를 마운트하는지 여부뿐이다. 설정 파일이 바뀌거나 지워지면 알림이 꺼질 수 있다.
+  - 이 판단과, `elwatch.process`가 MCS 카테고리가 없는(`s0`) 파일을 읽을 수 있는지는 호스트에서 확인하지 않았다. 다음 명령으로 확인한다. 결과가 다르면 정책이나 라벨을 바꾸기 전에 기록하고 검토한다.
+
+    ```sh
+    sudo sesearch -A -s container_t -t container_file_t -c file -p write
+    sudo sesearch -A -s elwatch.process -t container_file_t -c file -p read
+    sudo ausearch -m AVC,USER_AVC -ts recent
+    ```
 - `http_port_t` `name_connect`: Discord 웹훅과 Healthchecks.io heartbeat(`hc-ping.com:443`)의 HTTPS 연결. `http_port_t`에 묶인 다른 포트(80, 8443 등)도 SELinux상 허용되지만 프로그램은 https 웹훅 URL과 https ping URL만 받는다. listen/bind는 허용하지 않는다.
 
 ### 8.3 거부가 생길 때

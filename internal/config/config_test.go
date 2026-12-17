@@ -1,7 +1,6 @@
 package config
 
 import (
-	"bytes"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -39,10 +38,9 @@ func loadDoc(t *testing.T, content string) (Config, error) {
 
 func TestLoadFeatures(t *testing.T) {
 	base := Config{
-		JournalDir:         "/var/log/journal",
-		StateDir:           "/var/lib/elwatch",
-		LogLevel:           slog.LevelInfo,
-		DiscordWebhookFile: "/run/elwatch/secrets/elwatch-discord-webhook",
+		JournalDir: "/var/log/journal",
+		StateDir:   "/var/lib/elwatch",
+		LogLevel:   slog.LevelInfo,
 	}
 	ssh := sshlogin.DefaultConfig()
 	upd := secupdate.DefaultConfig()
@@ -79,11 +77,20 @@ func TestLoadFeatures(t *testing.T) {
 			want: func(c Config) Config { c.UnitFail = &uf; return c },
 		},
 		{
-			name: "heartbeat default secret",
+			name: "heartbeat",
 			doc:  discordDoc + sep + unitFailDoc + sep + hdr + "kind: Heartbeat\n",
 			want: func(c Config) Config {
 				c.UnitFail = &uf
-				c.HeartbeatURLFile = "/run/elwatch/secrets/elwatch-heartbeat-url"
+				c.Heartbeat = true
+				return c
+			},
+		},
+		{
+			name: "heartbeat with empty spec",
+			doc:  discordDoc + "spec: {}\n" + sep + unitFailDoc + sep + hdr + "kind: Heartbeat\nspec:\n",
+			want: func(c Config) Config {
+				c.UnitFail = &uf
+				c.Heartbeat = true
 				return c
 			},
 		},
@@ -103,6 +110,11 @@ func TestLoadFeatures(t *testing.T) {
 			want: func(c Config) Config { c.UnitFail = &uf; return c },
 		},
 		{
+			name: "empty, comment-only and null documents",
+			doc:  "# comment\n" + sep + sep + "# comment\n" + sep + discordDoc + "--- ~\n" + "--- null\n" + sep + "null\n" + sep + unitFailDoc + "...\n",
+			want: func(c Config) Config { c.UnitFail = &uf; return c },
+		},
+		{
 			name: "full override",
 			doc: hdr + `kind: Agent
 spec:
@@ -111,12 +123,8 @@ spec:
   stateDir: /s
 ---
 ` + hdr + `kind: DiscordNotifier
-spec:
-  webhookURLSecret: my.hook_1
 ---
 ` + hdr + `kind: Heartbeat
-spec:
-  pingURLSecret: my-ping
 ---
 ` + hdr + `kind: SSHLoginAlert
 spec:
@@ -138,14 +146,13 @@ spec:
 				u.Units = []string{"a.service"}
 				u.Comms = []string{"x", "y"}
 				return Config{
-					JournalDir:         "/j",
-					StateDir:           "/s",
-					LogLevel:           slog.LevelDebug,
-					DiscordWebhookFile: "/run/elwatch/secrets/my.hook_1",
-					HeartbeatURLFile:   "/run/elwatch/secrets/my-ping",
-					SSH:                &sshlogin.Config{Units: []string{"sshd.service", "ssh.service"}, Comms: []string{"sshd"}, Exes: []string{"/usr/sbin/sshd"}},
-					SecUpdate:          &u,
-					UnitFail:           &unitfail.Config{Ignore: []string{"a.service", "getty@tty1.service"}},
+					JournalDir: "/j",
+					StateDir:   "/s",
+					LogLevel:   slog.LevelDebug,
+					Heartbeat:  true,
+					SSH:        &sshlogin.Config{Units: []string{"sshd.service", "ssh.service"}, Comms: []string{"sshd"}, Exes: []string{"/usr/sbin/sshd"}},
+					SecUpdate:  &u,
+					UnitFail:   &unitfail.Config{Ignore: []string{"a.service", "getty@tty1.service"}},
 				}
 			},
 		},
@@ -174,39 +181,37 @@ func TestLoadErrors(t *testing.T) {
 		{"no alert kind", discordDoc, "no SSHLoginAlert"},
 		{"only agent and heartbeat", discordDoc + sep + hdr + "kind: Heartbeat\n", "no SSHLoginAlert"},
 		{"empty file", "", "no DiscordNotifier"},
-		{"duplicate kind", valid + sep + unitFailDoc, "UnitFailureAlert: defined more than once"},
-		{"bad apiVersion", valid + sep + "apiVersion: v1\nkind: Agent\n", `unsupported apiVersion "v1"`},
+		{"duplicate kind", valid + sep + unitFailDoc, "line 7: UnitFailureAlert defined more than once"},
+		{"bad apiVersion", valid + sep + "apiVersion: v1\nkind: Agent\n", "line 7: unsupported apiVersion (want elwatch/v1alpha1)"},
 		{"missing apiVersion", valid + sep + "kind: Agent\n", "unsupported apiVersion"},
-		{"bad kind", valid + sep + hdr + "kind: Bogus\n", `unknown kind "Bogus"`},
+		{"bad kind", valid + sep + hdr + "kind: Bogus\n", "line 7: unknown kind (want one of Agent, DiscordNotifier, Heartbeat, SSHLoginAlert, SecurityUpdateAlert, UnitFailureAlert)"},
 		{"missing kind", valid + sep + hdr, "unknown kind"},
-		{"unknown top-level key", valid + sep + hdr + "kind: Agent\nmetadata: {}\n", `unknown field "metadata"`},
-		{"unknown spec key", discordDoc + sep + unitFailDoc + "spec:\n  ignor: [a.service]\n", `unknown field "ignor"`},
-		{"unknown key behind alias", discordDoc + sep + "&r\n" + sshDoc + "spec: *r\n", `unknown field "apiVersion"`},
-		{"unknown spec key in agent", valid + sep + hdr + "kind: Agent\nspec:\n  level: info\n", `Agent: line 10: unknown field "level"`},
-		{"duplicate top-level key", valid + sep + hdr + "kind: Agent\nkind: Agent\n", "already defined"},
-		{"duplicate spec key", discordDoc + sep + unitFailDoc + "spec:\n  ignore: []\n  ignore: []\n", "already defined"},
-		{"document is a list", valid + sep + "- a\n", "not a mapping"},
+		{"apiVersion is a mapping", valid + sep + "apiVersion: {a: b}\nkind: Agent\n", "line 7: value has the wrong type"},
+		{"unknown top-level key", valid + sep + hdr + "kind: Agent\nmetadata: {}\n", "Agent document at line 7: line 9: unknown field"},
+		{"unknown spec key", discordDoc + sep + unitFailDoc + "spec:\n  ignor: [a.service]\n", "UnitFailureAlert document at line 4: line 7: unknown field"},
+		{"unknown notifier spec key", discordDoc + "spec:\n  webhookURLSecret: x\n" + sep + unitFailDoc, "DiscordNotifier document at line 1: line 4: unknown field"},
+		{"unknown heartbeat spec key", valid + sep + hdr + "kind: Heartbeat\nspec:\n  pingURLSecret: x\n", "Heartbeat document at line 7: line 10: unknown field"},
+		{"unknown key behind alias", discordDoc + sep + sshDoc + "spec: &s {units: [a]}\nx: *s\n", "line 7: unknown field"},
+		{"duplicate top-level key", valid + sep + hdr + "kind: Agent\nkind: Agent\n", "line 9: duplicate key"},
+		{"duplicate spec key", discordDoc + sep + unitFailDoc + "spec:\n  ignore: []\n  ignore: []\n", "line 8: duplicate key"},
+		{"duplicate unknown key", valid + sep + hdr + "kind: Agent\nx: 1\nx: 2\n", "line 10: duplicate key"},
+		{"document is a list", valid + sep + "- a\n", "line 7: document is not a mapping"},
 		{"document is a scalar", valid + sep + "text\n", "not a mapping"},
-		{"spec is a list", discordDoc + sep + unitFailDoc + "spec: [a]\n", "UnitFailureAlert"},
-		{"wrong type", discordDoc + sep + sshDoc + "spec:\n  units: sshd.service\n", "line 7"},
+		{"spec is a list", discordDoc + sep + unitFailDoc + "spec: [a]\n", "UnitFailureAlert document at line 4: line 6: value has the wrong type"},
+		{"wrong type", discordDoc + sep + sshDoc + "spec:\n  units: sshd.service\n", "line 7: value has the wrong type"},
 		{"syntax error", valid + sep + "a: [\n", "yaml"},
-		{"bad level", valid + sep + hdr + "kind: Agent\nspec:\n  logLevel: trace\n", `spec.logLevel: unknown level "trace"`},
-		{"relative state dir", valid + sep + hdr + "kind: Agent\nspec:\n  stateDir: state\n", "Agent: spec.stateDir: path is not absolute"},
+		{"bad level", valid + sep + hdr + "kind: Agent\nspec:\n  logLevel: trace\n", "Agent document at line 7: spec.logLevel: unknown level (want debug, info, warn or error)"},
+		{"relative state dir", valid + sep + hdr + "kind: Agent\nspec:\n  stateDir: state\n", "Agent document at line 7: spec.stateDir: path is not absolute"},
 		{"control in journal dir", valid + sep + hdr + "kind: Agent\nspec:\n  journalDir: \"/a\\nb\"\n", "spec.journalDir: path contains control characters"},
-		{"relative exe", discordDoc + sep + sshDoc + "spec:\n  exes: [/ok, sshd]\n", "SSHLoginAlert: spec.exes[1]: path is not absolute"},
+		{"relative exe", discordDoc + sep + sshDoc + "spec:\n  exes: [/ok, sshd]\n", "SSHLoginAlert document at line 4: spec.exes[1]: path is not absolute"},
 		{"control in unit", discordDoc + sep + sshDoc + "spec:\n  units: [\"a\\u0000\"]\n", "spec.units[0]: item contains control characters"},
 		{"empty item", discordDoc + sep + updateDoc + "spec:\n  comms: [a, \"\"]\n", "spec.comms[1]: empty item"},
 		{"empty units", discordDoc + sep + sshDoc + "spec:\n  units: []\n", "spec.units: must not be empty"},
+		{"null units", discordDoc + sep + sshDoc + "spec:\n  units: ~\n", "spec.units: must not be empty"},
 		{"empty comms", discordDoc + sep + updateDoc + "spec:\n  comms: []\n", "spec.comms: must not be empty"},
 		{"empty exes", discordDoc + sep + sshDoc + "spec:\n  exes: []\n", "spec.exes: must not be empty"},
 		{"unit without type", discordDoc + sep + unitFailDoc + "spec:\n  ignore: [nginx]\n", "spec.ignore[0]"},
 		{"unit with space", discordDoc + sep + unitFailDoc + "spec:\n  ignore: [a.service, b c.service]\n", "spec.ignore[1]"},
-		{"secret path traversal", hdr + "kind: DiscordNotifier\nspec:\n  webhookURLSecret: ../x\n" + sep + unitFailDoc, `DiscordNotifier: spec.webhookURLSecret: invalid secret name: character 1 is not allowed`},
-		{"secret with slash", hdr + "kind: DiscordNotifier\nspec:\n  webhookURLSecret: a/b\n" + sep + unitFailDoc, "invalid secret name"},
-		{"secret starts with dot", hdr + "kind: DiscordNotifier\nspec:\n  webhookURLSecret: .x\n" + sep + unitFailDoc, "invalid secret name"},
-		{"secret empty", hdr + "kind: DiscordNotifier\nspec:\n  webhookURLSecret: \"\"\n" + sep + unitFailDoc, "out of range"},
-		{"secret too long", hdr + "kind: DiscordNotifier\nspec:\n  webhookURLSecret: " + strings.Repeat("a", 254) + "\n" + sep + unitFailDoc, "out of range"},
-		{"bad heartbeat secret", valid + sep + hdr + "kind: Heartbeat\nspec:\n  pingURLSecret: ../x\n", "Heartbeat: spec.pingURLSecret"},
 		{"size cap", valid + "# " + strings.Repeat("x", maxConfigFileSize) + "\n", "exceeds"},
 	}
 	for _, tt := range tests {
@@ -228,136 +233,59 @@ func TestLoadErrors(t *testing.T) {
 func TestLoadErrorNamesFile(t *testing.T) {
 	p := writeFile(t, t.TempDir(), "a.yaml", discordDoc+sep+sshDoc+"spec:\n  exes: [/ok, sshd]\n")
 	_, err := Load(p)
-	want := "config: " + p + ": SSHLoginAlert: spec.exes[1]: path is not absolute"
+	want := "config: " + p + ": SSHLoginAlert document at line 4: spec.exes[1]: path is not absolute"
 	if err == nil || err.Error() != want {
 		t.Errorf("error = %v, want %q", err, want)
 	}
 }
 
-func TestLoadPathErrorHidesValue(t *testing.T) {
+func TestLoadErrorHidesValue(t *testing.T) {
 	const url = "https://discord.com/api/webhooks/1/secret-token"
 	tests := map[string]string{
-		"journalDir": hdr + "kind: Agent\nspec:\n  journalDir: " + url + "\n",
-		"stateDir":   hdr + "kind: Agent\nspec:\n  stateDir: " + url + "\n",
-		"exes":       sshDoc + "spec:\n  exes: [" + url + "]\n",
-		"ignore":     unitFailDoc + "spec:\n  ignore: [" + url + "]\n",
-		"control":    updateDoc + "spec:\n  units: [\"" + url + "\\n\"]\n",
-		"webhook":    hdr + "kind: DiscordNotifier\nspec:\n  webhookURLSecret: " + url + "\n---\n" + sshDoc,
-		"ping":       hdr + "kind: Heartbeat\nspec:\n  pingURLSecret: " + url + "\n---\n" + sshDoc,
+		"journalDir":  hdr + "kind: Agent\nspec:\n  journalDir: " + url + "\n",
+		"stateDir":    hdr + "kind: Agent\nspec:\n  stateDir: " + url + "\n",
+		"logLevel":    hdr + "kind: Agent\nspec:\n  logLevel: " + url + "\n",
+		"exes":        sshDoc + "spec:\n  exes: [" + url + "]\n",
+		"ignore":      unitFailDoc + "spec:\n  ignore: [" + url + "]\n",
+		"control":     updateDoc + "spec:\n  units: [\"" + url + "\\n\"]\n",
+		"apiVersion":  "apiVersion: " + url + "\nkind: Agent\n",
+		"kind":        hdr + "kind: " + url + "\n",
+		"top key":     hdr + "kind: Agent\n" + url + ": x\n",
+		"spec key":    hdr + "kind: DiscordNotifier\nspec:\n  " + url + ": x\n",
+		"dup key":     hdr + "kind: Agent\nspec:\n  " + url + ": x\n  " + url + ": y\n",
+		"wrong type":  sshDoc + "spec:\n  units: secret-token\n",
+		"kind is map": hdr + "kind: {secret-token: 1}\n",
 	}
 	for name, doc := range tests {
 		t.Run(name, func(t *testing.T) {
-			if !strings.Contains(doc, "DiscordNotifier") {
-				doc = discordDoc + sep + doc
-			}
-			_, err := loadDoc(t, doc)
+			_, err := loadDoc(t, discordDoc+sep+unitFailDoc+sep+doc)
 			if err == nil {
 				t.Fatal("Load succeeded, want error")
 			}
-			if !strings.Contains(err.Error(), "spec.") {
-				t.Errorf("error %q does not name the field", err)
+			if !strings.Contains(err.Error(), "line ") {
+				t.Errorf("error %q does not name the line", err)
 			}
-			if strings.Contains(err.Error(), "secret-token") {
+			if strings.Contains(err.Error(), "secret") {
 				t.Errorf("error leaks value: %v", err)
 			}
 		})
 	}
 }
 
-func TestLoadDirectory(t *testing.T) {
-	t.Run("order and filter", func(t *testing.T) {
-		dir := t.TempDir()
-		writeFile(t, dir, "20-ssh.yml", sshDoc)
-		writeFile(t, dir, "10-base.yaml", discordDoc)
-		writeFile(t, dir, "notes.txt", "not yaml: [")
-		writeFile(t, dir, ".hidden.yaml", "not yaml: [")
-		writeFile(t, dir, "UPPER.YAML", "not yaml: [")
-		if err := os.Mkdir(filepath.Join(dir, "sub.yaml"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		writeFile(t, filepath.Join(dir, "sub.yaml"), "x.yaml", "not yaml: [")
-		if err := os.Symlink(filepath.Join(dir, "10-base.yaml"), filepath.Join(dir, "link.yaml")); err != nil {
-			t.Fatal(err)
-		}
-
-		got, err := Load(dir)
-		if err != nil {
-			t.Fatalf("Load: %v", err)
-		}
-		if got.SSH == nil || got.DiscordWebhookFile == "" {
-			t.Errorf("Load = %+v, want SSH and Discord set", got)
-		}
-	})
-
-	t.Run("files are read by name", func(t *testing.T) {
-		dir := t.TempDir()
-		writeFile(t, dir, "b.yaml", hdr+"kind: Agent\nspec:\n  stateDir: /b\n")
-		writeFile(t, dir, "a.yaml", hdr+"kind: Agent\nspec:\n  stateDir: /a\n"+sep+discordDoc+sep+unitFailDoc)
-		_, err := Load(dir)
-		if err == nil || !strings.Contains(err.Error(), "b.yaml") || !strings.Contains(err.Error(), "first in "+filepath.Join(dir, "a.yaml")) {
-			t.Errorf("error = %v, want duplicate Agent reported in b.yaml", err)
-		}
-	})
-
-	t.Run("duplicate kind across files", func(t *testing.T) {
-		dir := t.TempDir()
-		writeFile(t, dir, "a.yaml", discordDoc+sep+sshDoc)
-		writeFile(t, dir, "b.yaml", sshDoc)
-		_, err := Load(dir)
-		if err == nil || !strings.Contains(err.Error(), "SSHLoginAlert: defined more than once") {
-			t.Errorf("error = %v, want duplicate kind", err)
-		}
-	})
-
-	t.Run("kinds split across files", func(t *testing.T) {
-		dir := t.TempDir()
-		writeFile(t, dir, "a.yaml", discordDoc)
-		writeFile(t, dir, "b.yaml", unitFailDoc)
-		got, err := Load(dir)
-		if err != nil || got.UnitFail == nil {
-			t.Errorf("Load = %+v, %v, want UnitFail set", got, err)
-		}
-	})
-
-	t.Run("no matching files", func(t *testing.T) {
-		dir := t.TempDir()
-		writeFile(t, dir, "notes.txt", "x")
-		if _, err := Load(dir); err == nil {
-			t.Error("Load succeeded, want error")
-		}
-	})
-
-	t.Run("missing path", func(t *testing.T) {
-		if _, err := Load(filepath.Join(t.TempDir(), "missing")); err == nil {
-			t.Error("Load succeeded, want error")
-		}
-	})
+func TestLoadPathErrors(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := Load(dir); err == nil || !strings.Contains(err.Error(), "is a directory") {
+		t.Errorf("Load(dir) error = %v, want a directory error", err)
+	}
+	if _, err := Load(filepath.Join(dir, "missing")); err == nil {
+		t.Error("Load(missing) succeeded, want error")
+	}
 }
 
-func TestWriteDefaultRoundTrip(t *testing.T) {
-	var buf bytes.Buffer
-	if err := WriteDefault(&buf); err != nil {
-		t.Fatalf("WriteDefault: %v", err)
-	}
-	got, err := loadDoc(t, buf.String())
+func TestLoadExample(t *testing.T) {
+	got, err := Load("../../deploy/config/elwatch.yaml")
 	if err != nil {
-		t.Fatalf("Load(default): %v\n%s", err, buf.String())
-	}
-	upd := secupdate.DefaultConfig()
-	ssh := sshlogin.DefaultConfig()
-	uf := unitfail.Config{Ignore: []string{}}
-	want := Config{
-		JournalDir:         "/var/log/journal",
-		StateDir:           "/var/lib/elwatch",
-		LogLevel:           slog.LevelInfo,
-		DiscordWebhookFile: "/run/elwatch/secrets/elwatch-discord-webhook",
-		HeartbeatURLFile:   "/run/elwatch/secrets/elwatch-heartbeat-url",
-		SSH:                &ssh,
-		SecUpdate:          &upd,
-		UnitFail:           &uf,
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("Load(default) = %+v, want %+v", got, want)
+		t.Fatalf("Load: %v", err)
 	}
 	if want := []string{"SSHLoginAlert", "SecurityUpdateAlert", "UnitFailureAlert", "Heartbeat"}; !reflect.DeepEqual(got.Enabled(), want) {
 		t.Errorf("Enabled = %v, want %v", got.Enabled(), want)
