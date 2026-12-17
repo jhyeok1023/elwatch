@@ -244,6 +244,8 @@ func (h *harness) run(t *testing.T, cond func() bool) {
 	}
 }
 
+const testKeyFP = "SHA256:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/AbCdE"
+
 func sshEntry(cursor, msg string) journal.Entry {
 	return journal.Entry{
 		Cursor:   cursor,
@@ -319,7 +321,7 @@ func TestSSHLogin(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.user, func(t *testing.T) {
 			h := newHarness(t, []journal.Entry{
-				sshEntry("c1", "Accepted publickey for "+tt.user+" from 192.0.2.7 port 51234 ssh2: ED25519 SHA256:abc"),
+				sshEntry("c1", "Accepted publickey for "+tt.user+" from 192.0.2.7 port 51234 ssh2: ED25519 "+testKeyFP),
 			})
 			h.run(t, func() bool { return len(h.store.Saved()) == 1 })
 
@@ -332,16 +334,64 @@ func TestSSHLogin(t *testing.T) {
 				t.Errorf("message = %+v", m)
 			}
 			want := map[string]string{
-				"호스트":   "odyssey",
-				"사용자":   tt.user,
-				"접속 주소": "192.0.2.7:51234",
-				"인증 방식": "publickey",
+				"호스트":           "odyssey",
+				"사용자":           tt.user,
+				"접속 주소":         "192.0.2.7:51234",
+				"인증 방식":         "publickey",
+				"키 fingerprint": testKeyFP,
 			}
 			if got := fieldMap(m); !reflect.DeepEqual(got, want) {
 				t.Errorf("fields = %v, want %v", got, want)
 			}
 			if got := h.store.Saved(); !reflect.DeepEqual(got, []string{"c1"}) {
 				t.Errorf("saved = %v", got)
+			}
+		})
+	}
+}
+
+func TestSSHMessageKeyField(t *testing.T) {
+	tests := []struct {
+		name        string
+		ev          sshlogin.Event
+		wantField   bool
+		wantValue   string
+		wantLiteral bool
+	}{
+		{
+			name:        "publickey with fingerprint",
+			ev:          sshlogin.Event{User: "alice", Method: "publickey", KeyFingerprint: testKeyFP},
+			wantField:   true,
+			wantValue:   testKeyFP,
+			wantLiteral: true,
+		},
+		{
+			name:      "publickey without fingerprint",
+			ev:        sshlogin.Event{User: "alice", Method: "publickey"},
+			wantField: true,
+			wantValue: "확인 불가",
+		},
+		{
+			name: "password",
+			ev:   sshlogin.Event{User: "alice", Method: "password"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got *notify.Field
+			for _, f := range sshMessage(tt.ev).Fields {
+				if f.Name == "키 fingerprint" {
+					got = &f
+				}
+			}
+			if (got != nil) != tt.wantField {
+				t.Fatalf("key field present = %v, want %v", got != nil, tt.wantField)
+			}
+			if got == nil {
+				return
+			}
+			if got.Value != tt.wantValue || got.Literal != tt.wantLiteral {
+				t.Errorf("key field = %+v, want value %q literal %v", *got, tt.wantValue, tt.wantLiteral)
 			}
 		})
 	}

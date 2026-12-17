@@ -12,6 +12,11 @@ import (
 
 var testTime = time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
 
+const (
+	testFP   = "SHA256:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/AbCdE"
+	testCAFP = "SHA256:ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210/+ZyXwV"
+)
+
 func entry(msg string) journal.Entry {
 	return journal.Entry{
 		Fields: map[string]string{
@@ -217,6 +222,44 @@ func TestParse(t *testing.T) {
 			}
 			if got != tt.want {
 				t.Errorf("Parse() = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseKeyFingerprint(t *testing.T) {
+	const prefix = "Accepted publickey for alice from 192.0.2.1 port 22 ssh2"
+	tests := []struct {
+		name string
+		msg  string
+		want string
+	}{
+		{"ed25519", prefix + ": ED25519 " + testFP, testFP},
+		{"rsa", prefix + ": RSA " + testFP, testFP},
+		{"security key", prefix + ": ED25519-SK " + testFP, testFP},
+		{"certificate", prefix + ": ED25519-CERT " + testFP + " ID alice (serial 7) CA ED25519 " + testCAFP, testFP},
+		{"certificate key id spoofing ca", prefix + ": RSA-CERT " + testFP + " ID x (serial 1) CA ED25519 " + testCAFP + " (serial 2) CA RSA SHA256:fake", testFP},
+		{"no key info", prefix, ""},
+		{"unknown key type", prefix + ": DSA " + testFP, ""},
+		{"md5", prefix + ": ED25519 MD5:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff", ""},
+		{"short fingerprint", prefix + ": ED25519 SHA256:abc123", ""},
+		{"long fingerprint", prefix + ": ED25519 " + testFP + "A", ""},
+		{"trailing text after plain key", prefix + ": RSA " + testFP + ", unexpected warning", ""},
+		{"comma after fingerprint", prefix + ": RSA " + testFP + ",", ""},
+		{"certificate without id", prefix + ": ED25519-CERT " + testFP, ""},
+		{"certificate with other suffix", prefix + ": ED25519-CERT " + testFP + " serial 7", ""},
+		{"markdown in key type", prefix + ": `ED25519` " + testFP, ""},
+		{"password with key info", "Accepted password for alice from 192.0.2.1 port 22 ssh2: ED25519 " + testFP, ""},
+	}
+	p := NewParser(DefaultConfig())
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ev, ok, err := p.Parse(entry(tt.msg))
+			if err != nil || !ok {
+				t.Fatalf("Parse() = %v, %v; want ok", ok, err)
+			}
+			if ev.KeyFingerprint != tt.want {
+				t.Errorf("KeyFingerprint = %q, want %q", ev.KeyFingerprint, tt.want)
 			}
 		})
 	}
