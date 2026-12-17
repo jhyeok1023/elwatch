@@ -136,6 +136,7 @@ type Agent struct {
 }
 
 // New returns an Agent that reads from source and notifies through notifier.
+// A nil ssh, updates or units turns off the matching alert.
 func New(ssh *sshlogin.Parser, updates *secupdate.Collector, units *unitfail.Parser, source Source, store CursorStore, notices NoticeStore, notifier notify.Notifier, logger *slog.Logger, opts ...Option) *Agent {
 	a := &Agent{
 		ssh:          ssh,
@@ -238,6 +239,9 @@ func (a *Agent) handle(ctx context.Context, e journal.Entry) {
 }
 
 func (a *Agent) handleSSH(ctx context.Context, e journal.Entry) {
+	if a.ssh == nil {
+		return
+	}
 	ev, ok, err := a.ssh.Parse(e)
 	switch {
 	case errors.Is(err, sshlogin.ErrUntrustedSource):
@@ -251,6 +255,9 @@ func (a *Agent) handleSSH(ctx context.Context, e journal.Entry) {
 }
 
 func (a *Agent) handleUnitFailure(ctx context.Context, e journal.Entry) {
+	if a.units == nil {
+		return
+	}
 	ev, ok, err := a.units.Parse(e)
 	switch {
 	case errors.Is(err, unitfail.ErrUntrustedSource):
@@ -311,7 +318,17 @@ func (a *Agent) evictFailures(now time.Time) {
 	delete(a.failedUnits, oldest)
 }
 
+// extendIdle counts d as blocked time of the update collector, if enabled.
+func (a *Agent) extendIdle(d time.Duration) {
+	if a.updates != nil {
+		a.updates.ExtendIdle(d)
+	}
+}
+
 func (a *Agent) addUpdate(e journal.Entry) {
+	if a.updates == nil {
+		return
+	}
 	_, err := a.updates.Add(e)
 	switch {
 	case errors.Is(err, secupdate.ErrUntrustedSource):
@@ -322,6 +339,9 @@ func (a *Agent) addUpdate(e journal.Entry) {
 }
 
 func (a *Agent) flush(ctx context.Context) {
+	if a.updates == nil {
+		return
+	}
 	for _, r := range a.updates.Ready(a.now()) {
 		a.sendReport(ctx, r)
 	}
@@ -386,7 +406,7 @@ func (a *Agent) recordNotice(n state.Notice) {
 // saveCursor saves the unsaved cursor unless a dnf run is buffered. Failures are logged because the agent
 // can keep running; the cost is a replay after a restart.
 func (a *Agent) saveCursor() {
-	if a.unsaved == "" || a.updates.Len() > 0 {
+	if a.unsaved == "" || (a.updates != nil && a.updates.Len() > 0) {
 		return
 	}
 	if err := a.store.Save(a.unsaved); err != nil {

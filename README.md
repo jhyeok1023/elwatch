@@ -13,12 +13,17 @@ RHEL 계열 서버용 보안 알림 에이전트
 - [x] systemd unit 실패 알림
 - [ ] 설정 변조 알림
 - [ ] 사용자 생성 알림
-- [ ] YAML로 설정파일 구성
+- [x] YAML로 설정파일 구성
 
 ### 알림 플랫폼
 
 - [x] 에이전트 heartbeat (Healthchecks.io)
 - [x] Discord
+
+## 문서
+
+- [설정](docs/configuration.md): YAML 설정 파일 형식과 설치 절차
+- [배포 가이드](docs/deploy.md)
 
 ## 지원 플랫폼
 
