@@ -40,9 +40,6 @@ const (
 	// unitFailureInterval is how long after a notified failure further
 	// failures of the same unit stay silent.
 	unitFailureInterval = 10 * time.Minute
-
-	// maxTrackedUnits bounds the memory used to remember notified units.
-	maxTrackedUnits = 1024
 )
 
 // Source supplies journal entries in order.
@@ -118,9 +115,6 @@ type Agent struct {
 	// lastHeartbeat is the time of the last heartbeat attempt, whether it
 	// succeeded or not.
 	lastHeartbeat time.Time
-	// failSignalled records that a failure signal is outstanding, so that the
-	// next delivered notification, even a later one, sends a ping at once.
-	failSignalled bool
 
 	// unsaved is the cursor of the latest processed entry that has not been
 	// saved yet.
@@ -290,32 +284,15 @@ func (a *Agent) recentFailure(ev unitfail.Event) (last time.Time, suppressed boo
 
 // recordFailure remembers the time of a notified failure. A message that
 // could not be delivered is recorded too, because it would be rejected again.
+// Records that no longer suppress anything as of ev are dropped, so memory
+// grows only with the units that failed within unitFailureInterval.
 func (a *Agent) recordFailure(ev unitfail.Event) {
-	if _, ok := a.failedUnits[ev.Unit]; !ok && len(a.failedUnits) >= maxTrackedUnits {
-		a.evictFailures(ev.Time)
-	}
-	a.failedUnits[ev.Unit] = ev.Time
-}
-
-// evictFailures drops records that no longer suppress anything as of now and,
-// if the map is still full, the oldest record.
-func (a *Agent) evictFailures(now time.Time) {
 	for unit, t := range a.failedUnits {
-		if now.Sub(t) >= unitFailureInterval {
+		if ev.Time.Sub(t) >= unitFailureInterval {
 			delete(a.failedUnits, unit)
 		}
 	}
-	if len(a.failedUnits) < maxTrackedUnits {
-		return
-	}
-	var oldest string
-	var oldestTime time.Time
-	for unit, t := range a.failedUnits {
-		if oldest == "" || t.Before(oldestTime) {
-			oldest, oldestTime = unit, t
-		}
-	}
-	delete(a.failedUnits, oldest)
+	a.failedUnits[ev.Unit] = ev.Time
 }
 
 // extendIdle counts d as blocked time of the update collector, if enabled.

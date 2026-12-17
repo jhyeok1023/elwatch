@@ -62,13 +62,10 @@ func count(bs []beat, kind string) int {
 }
 
 // checkSpacing fails if two consecutive beats are closer than the heartbeat
-// interval, ignoring a ping that follows a recovery.
+// interval.
 func checkSpacing(t *testing.T, bs []beat) {
 	t.Helper()
 	for i := 1; i < len(bs); i++ {
-		if bs[i].kind == "ping" && bs[i-1].kind == "fail" {
-			continue
-		}
 		if gap := bs[i].at.Sub(bs[i-1].at); gap < heartbeatInterval {
 			t.Errorf("beat %d (%s) came %v after beat %d, want at least %v", i, bs[i].kind, gap, i-1, heartbeatInterval)
 		}
@@ -158,15 +155,18 @@ func TestHeartbeatFailDuringLongOutage(t *testing.T) {
 		}
 		checkSpacing(t, got)
 
-		time.Sleep(maxBackoff)
+		// Delivery resumes within maxBackoff of the end of the outage, and the
+		// next regular ping follows within a heartbeat interval and a tick.
+		recoveryBound := maxBackoff + heartbeatInterval + defaultTickInterval
+		time.Sleep(recoveryBound)
 		synctest.Wait()
 		got = hb.Beats()
 		last := got[len(got)-1]
 		if last.kind != "ping" {
 			t.Fatalf("kinds = %v, want a ping after recovery", kinds(got))
 		}
-		if d := last.at.Sub(start); d < outage || d > outage+maxBackoff {
-			t.Errorf("recovery ping at %v, want within %v after the outage ends at %v", d, maxBackoff, outage)
+		if d := last.at.Sub(start); d < outage || d > outage+recoveryBound {
+			t.Errorf("recovery ping at %v, want within %v after the outage ends at %v", d, recoveryBound, outage)
 		}
 		if n := len(h.notifier.Messages()); n != 1 {
 			t.Errorf("got %d messages, want 1", n)
@@ -204,9 +204,10 @@ func TestHeartbeatRecoversAfterDroppedMessage(t *testing.T) {
 		if i < 1 || got[i-1].kind != "fail" {
 			t.Fatalf("kinds = %v, want fails then a ping", kinds(got))
 		}
-		if !got[i].at.Equal(delivered) {
-			t.Errorf("first ping at %v, want it when bob's login is delivered at %v", got[i].at, delivered)
+		if d := got[i].at.Sub(delivered); d < 0 || d > heartbeatInterval+defaultTickInterval {
+			t.Errorf("first ping %v after bob's login was delivered, want within %v", d, heartbeatInterval+defaultTickInterval)
 		}
+		checkSpacing(t, got)
 		if msgs := h.notifier.Messages(); len(msgs) != 1 || fieldMap(msgs[0])["사용자"] != "bob" {
 			t.Errorf("messages = %+v, want only bob's login", msgs)
 		}

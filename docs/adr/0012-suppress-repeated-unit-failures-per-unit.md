@@ -1,6 +1,6 @@
 # 0012. 같은 유닛의 반복 실패는 10분에 한 번만 알림
 
-- Status: accepted
+- Status: superseded by 0016
 - Date: 2026-12-17
 
 ## Context

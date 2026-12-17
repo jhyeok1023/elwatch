@@ -4,12 +4,11 @@
 //
 // Usage:
 //
-//	elwatch [run] [-f PATH]     run the agent
-//	elwatch validate [-f PATH]  check the configuration without running
-//	elwatch config default      print the default configuration
+//	elwatch [run] [-f FILE]     run the agent
+//	elwatch validate [-f FILE]  check the configuration without running
 //
-// PATH is a configuration file or a directory of YAML files and defaults to
-// /etc/elwatch. See package config for the format.
+// FILE is the YAML configuration file and defaults to
+// /etc/elwatch/elwatch.yaml. See package config for the format.
 package main
 
 import (
@@ -41,12 +40,10 @@ func main() {
 }
 
 const usage = `usage:
-  elwatch [run] [-f PATH]    run the agent
-  elwatch validate [-f PATH] check the configuration without running
-  elwatch config default     print the default configuration
+  elwatch [run] [-f FILE]    run the agent
+  elwatch validate [-f FILE] check the configuration without running
 
-PATH is a configuration file or a directory of *.yaml and *.yml files
-(default ` + config.DefaultPath + `).
+FILE is the YAML configuration file (default ` + config.DefaultPath + `).
 `
 
 // runCLI runs the command named by args and returns the process exit code.
@@ -69,16 +66,6 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		return 0
-	case "config":
-		if len(rest) != 1 || rest[0] != "default" {
-			fmt.Fprint(stderr, usage)
-			return 2
-		}
-		if err := config.WriteDefault(stdout); err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
-		return 0
 	default:
 		fmt.Fprintf(stderr, "elwatch: unknown command %q\n\n%s", cmd, usage)
 		return 2
@@ -91,7 +78,7 @@ func parsePath(cmd string, args []string, stderr io.Writer) (path string, ok boo
 	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprint(stderr, usage) }
-	fs.StringVar(&path, "f", config.DefaultPath, "configuration file or directory")
+	fs.StringVar(&path, "f", config.DefaultPath, "configuration file")
 	if err := fs.Parse(args); err != nil || fs.NArg() > 0 {
 		if err == nil {
 			fs.Usage()
@@ -120,7 +107,7 @@ func run(path string, stderr io.Writer) error {
 	logger := slog.New(slog.NewJSONHandler(stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
 	slog.SetDefault(logger)
 
-	webhookURL, err := config.ReadWebhookURL(cfg.DiscordWebhookFile)
+	webhookURL, err := config.ReadWebhookURL(config.DiscordWebhookFile)
 	if err != nil {
 		return fmt.Errorf("read webhook URL: %w", err)
 	}
@@ -130,8 +117,8 @@ func run(path string, stderr io.Writer) error {
 	}
 
 	var opts []agent.Option
-	if cfg.HeartbeatURLFile != "" {
-		heartbeatURL, err := config.ReadHeartbeatURL(cfg.HeartbeatURLFile)
+	if cfg.Heartbeat {
+		heartbeatURL, err := config.ReadHeartbeatURL(config.HeartbeatURLFile)
 		if err != nil {
 			return fmt.Errorf("read heartbeat URL: %w", err)
 		}

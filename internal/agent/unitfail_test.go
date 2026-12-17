@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -209,62 +208,22 @@ func TestUnitFailureOtherMessageIDIgnored(t *testing.T) {
 	}
 }
 
-func TestRecordFailureBoundsTrackedUnits(t *testing.T) {
-	newAgent := func() *Agent {
-		return &Agent{failedUnits: make(map[string]time.Time)}
+func TestRecordFailurePrunesExpiredRecords(t *testing.T) {
+	a := &Agent{failedUnits: map[string]time.Time{
+		"expired.service":  t0,
+		"boundary.service": t0.Add(time.Second),
+		"recent.service":   t0.Add(2 * time.Second),
+		"future.service":   t0.Add(time.Hour),
+	}}
+	now := t0.Add(unitFailureInterval + time.Second)
+	a.recordFailure(unitfail.Event{Unit: "new.service", Time: now})
+
+	want := map[string]time.Time{
+		"recent.service": t0.Add(2 * time.Second),
+		"future.service": t0.Add(time.Hour),
+		"new.service":    now,
 	}
-	unit := func(i int) string { return fmt.Sprintf("u%d.service", i) }
-
-	t.Run("expired records are dropped first", func(t *testing.T) {
-		a := newAgent()
-		for i := range maxTrackedUnits {
-			a.failedUnits[unit(i)] = t0.Add(time.Duration(i) * time.Second)
-		}
-		now := t0.Add(unitFailureInterval + 10*time.Second)
-		a.recordFailure(unitfail.Event{Unit: "new.service", Time: now})
-
-		if _, ok := a.failedUnits["new.service"]; !ok {
-			t.Error("new unit not recorded")
-		}
-		if _, ok := a.failedUnits[unit(maxTrackedUnits-1)]; !ok {
-			t.Error("unexpired record was dropped")
-		}
-		if _, ok := a.failedUnits[unit(0)]; ok {
-			t.Error("expired record was kept")
-		}
-		if n := len(a.failedUnits); n > maxTrackedUnits {
-			t.Errorf("tracked %d units, want at most %d", n, maxTrackedUnits)
-		}
-	})
-
-	t.Run("oldest record is dropped when none expired", func(t *testing.T) {
-		a := newAgent()
-		for i := range maxTrackedUnits {
-			a.failedUnits[unit(i)] = t0.Add(time.Duration(i) * time.Millisecond)
-		}
-		a.recordFailure(unitfail.Event{Unit: "new.service", Time: t0.Add(time.Minute)})
-
-		if len(a.failedUnits) != maxTrackedUnits {
-			t.Errorf("tracked %d units, want %d", len(a.failedUnits), maxTrackedUnits)
-		}
-		if _, ok := a.failedUnits[unit(0)]; ok {
-			t.Error("oldest record was kept")
-		}
-		if _, ok := a.failedUnits["new.service"]; !ok {
-			t.Error("new unit not recorded")
-		}
-	})
-
-	t.Run("known unit is updated without eviction", func(t *testing.T) {
-		a := newAgent()
-		for i := range maxTrackedUnits {
-			a.failedUnits[unit(i)] = t0
-		}
-		later := t0.Add(time.Hour)
-		a.recordFailure(unitfail.Event{Unit: unit(5), Time: later})
-
-		if len(a.failedUnits) != maxTrackedUnits || !a.failedUnits[unit(5)].Equal(later) {
-			t.Errorf("tracked %d units, unit5 = %v", len(a.failedUnits), a.failedUnits[unit(5)])
-		}
-	})
+	if !reflect.DeepEqual(a.failedUnits, want) {
+		t.Errorf("failedUnits = %v, want %v", a.failedUnits, want)
+	}
 }

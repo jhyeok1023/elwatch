@@ -27,7 +27,6 @@ func (a *Agent) send(ctx context.Context, m notify.Message) bool {
 	for attempt := 1; ; attempt++ {
 		err := a.notifier.Notify(ctx, m)
 		if err == nil {
-			a.signalRecovered(ctx)
 			return true
 		}
 		if ctx.Err() != nil {

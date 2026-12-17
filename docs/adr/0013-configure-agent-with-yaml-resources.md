@@ -1,6 +1,6 @@
 # 0013. 기능별 kind의 YAML 리소스로 에이전트 설정
 
-- Status: accepted
+- Status: superseded by 0015
 - Date: 2026-12-17
 
 ## Context

@@ -26,18 +26,17 @@ Volume=/var/log/journal:/var/log/journal:ro
 # U: chown the volume to the container user. Z: private SELinux label, the
 # volume is used by this container only.
 Volume=elwatch-state.volume:/var/lib/elwatch:U,Z
-# Configuration directory, read-only. No relabel option on purpose: the host
-# directory is labeled container_file_t with semanage fcontext, see
-# docs/configuration.md.
+# Configuration directory holding elwatch.yaml, read-only. No relabel option
+# on purpose: the host directory is labeled container_file_t with semanage
+# fcontext, see docs/configuration.md.
 Volume=/etc/elwatch:/etc/elwatch:ro
 
 # Not under /run/secrets: podman mounts that directory itself for RHEL-based
 # images, and with ReadOnly=true a secret cannot be placed inside it.
-# The secret name (the part after /run/elwatch/secrets/) must match the secret
-# name in the YAML configuration. Remove the heartbeat line if the Heartbeat
-# document is removed from the configuration.
-Secret=elwatch-discord-webhook,type=mount,uid=10001,gid=10001,mode=0400,target=/run/elwatch/secrets/elwatch-discord-webhook
-Secret=elwatch-heartbeat-url,type=mount,uid=10001,gid=10001,mode=0400,target=/run/elwatch/secrets/elwatch-heartbeat-url
+# The targets are the fixed paths the agent reads. Remove the heartbeat line
+# if the Heartbeat document is removed from the configuration.
+Secret=elwatch-discord-webhook,type=mount,uid=10001,gid=10001,mode=0400,target=/run/elwatch/secrets/discord-webhook
+Secret=elwatch-heartbeat-url,type=mount,uid=10001,gid=10001,mode=0400,target=/run/elwatch/secrets/heartbeat-url
 
 [Service]
 Restart=on-failure

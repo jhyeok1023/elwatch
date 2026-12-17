@@ -1,10 +1,9 @@
-// Package config loads the agent configuration from YAML resources.
+// Package config loads the agent configuration from a YAML file.
 //
-// A configuration is a set of documents, each with an apiVersion, a kind and
-// a spec, read from a file or from the YAML files of a directory. Every
+// The file holds documents, each with an apiVersion, a kind and a spec. Every
 // feature has its own kind and a feature whose kind is absent is disabled.
-// Secret values are never part of the configuration: a resource names a
-// secret, which the container runtime mounts as a file under SecretDir.
+// Secret values are never part of the configuration: the container runtime
+// mounts them as files at fixed paths.
 package config
 
 import (
@@ -13,9 +12,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
-	"reflect"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -30,12 +30,14 @@ const (
 	// APIVersion is the only apiVersion that documents may use.
 	APIVersion = "elwatch/v1alpha1"
 
-	// DefaultPath is the configuration directory used when none is given.
-	DefaultPath = "/etc/elwatch"
+	// DefaultPath is the configuration file used when none is given.
+	DefaultPath = "/etc/elwatch/elwatch.yaml"
 
-	// SecretDir is the directory where secrets named by the configuration
-	// are mounted.
-	SecretDir = "/run/elwatch/secrets"
+	// DiscordWebhookFile is the file holding the Discord webhook URL.
+	DiscordWebhookFile = "/run/elwatch/secrets/discord-webhook"
+
+	// HeartbeatURLFile is the file holding the Healthchecks.io ping URL.
+	HeartbeatURLFile = "/run/elwatch/secrets/heartbeat-url"
 )
 
 const (
@@ -48,14 +50,11 @@ const (
 )
 
 const (
-	defaultLogLevel        = "info"
-	defaultJournalDir      = "/var/log/journal"
-	defaultStateDir        = "/var/lib/elwatch"
-	defaultWebhookSecret   = "elwatch-discord-webhook"
-	defaultHeartbeatSecret = "elwatch-heartbeat-url"
-	maxSecretFileSize      = 4 << 10
-	maxConfigFileSize      = 64 << 10
-	maxSecretNameLen       = 253
+	defaultLogLevel   = "info"
+	defaultJournalDir = "/var/log/journal"
+	defaultStateDir   = "/var/lib/elwatch"
+	maxSecretFileSize = 4 << 10
+	maxConfigFileSize = 64 << 10
 )
 
 // Config is the agent configuration.
@@ -64,15 +63,8 @@ type Config struct {
 	StateDir   string
 	LogLevel   slog.Level
 
-	// DiscordWebhookFile is the path of the file holding the webhook URL. The
-	// URL itself is never part of the configuration so that it cannot leak
-	// through logging of the Config.
-	DiscordWebhookFile string
-
-	// HeartbeatURLFile is the path of the file holding the Healthchecks.io
-	// ping URL, which is a secret like the webhook URL. It is empty if the
-	// heartbeat is disabled.
-	HeartbeatURLFile string
+	// Heartbeat reports whether a heartbeat is sent to Healthchecks.io.
+	Heartbeat bool
 
 	// SSH, SecUpdate and UnitFail are nil if the feature is disabled.
 	SSH       *sshlogin.Config
@@ -92,7 +84,7 @@ func (c Config) Enabled() []string {
 	if c.UnitFail != nil {
 		kinds = append(kinds, kindUnitFailureAlert)
 	}
-	if c.HeartbeatURLFile != "" {
+	if c.Heartbeat {
 		kinds = append(kinds, kindHeartbeat)
 	}
 	return kinds
@@ -102,14 +94,6 @@ type agentSpec struct {
 	LogLevel   string `yaml:"logLevel"`
 	JournalDir string `yaml:"journalDir"`
 	StateDir   string `yaml:"stateDir"`
-}
-
-type discordNotifierSpec struct {
-	WebhookURLSecret string `yaml:"webhookURLSecret"`
-}
-
-type heartbeatSpec struct {
-	PingURLSecret string `yaml:"pingURLSecret"`
 }
 
 type sshLoginAlertSpec struct {
@@ -127,119 +111,23 @@ type unitFailureAlertSpec struct {
 	Ignore []string `yaml:"ignore"`
 }
 
-func defaultAgentSpec() agentSpec {
-	return agentSpec{LogLevel: defaultLogLevel, JournalDir: defaultJournalDir, StateDir: defaultStateDir}
+// header holds the fields that select how a document is decoded.
+type header struct {
+	APIVersion string `yaml:"apiVersion"`
+	Kind       string `yaml:"kind"`
 }
 
-func defaultSSHLoginAlertSpec() sshLoginAlertSpec {
-	c := sshlogin.DefaultConfig()
-	return sshLoginAlertSpec{Units: c.Units, Comms: c.Comms, Exes: c.Exes}
-}
-
-func defaultSecurityUpdateAlertSpec() securityUpdateAlertSpec {
-	c := secupdate.DefaultConfig()
-	return securityUpdateAlertSpec{Units: c.Units, Comms: c.Comms}
-}
-
-func defaultUnitFailureAlertSpec() unitFailureAlertSpec {
-	return unitFailureAlertSpec{Ignore: unitfail.DefaultConfig().Ignore}
-}
-
-// document is the common shape of every resource.
+// document is the complete shape of a resource whose spec has type S.
 type document[S any] struct {
 	APIVersion string `yaml:"apiVersion"`
 	Kind       string `yaml:"kind"`
 	Spec       S      `yaml:"spec"`
 }
 
-// header is a document whose spec is decoded once its kind is known.
-type header = document[yaml.Node]
-
-// WriteDefault writes a configuration that enables every feature with its
-// default settings.
-func WriteDefault(w io.Writer) error {
-	docs := []any{
-		document[agentSpec]{APIVersion, kindAgent, defaultAgentSpec()},
-		document[discordNotifierSpec]{APIVersion, kindDiscordNotifier, discordNotifierSpec{defaultWebhookSecret}},
-		document[heartbeatSpec]{APIVersion, kindHeartbeat, heartbeatSpec{defaultHeartbeatSecret}},
-		document[sshLoginAlertSpec]{APIVersion, kindSSHLoginAlert, defaultSSHLoginAlertSpec()},
-		document[securityUpdateAlertSpec]{APIVersion, kindSecurityUpdateAlert, defaultSecurityUpdateAlertSpec()},
-		document[unitFailureAlertSpec]{APIVersion, kindUnitFailureAlert, defaultUnitFailureAlertSpec()},
-	}
-	enc := yaml.NewEncoder(w)
-	enc.SetIndent(2)
-	for _, d := range docs {
-		if err := enc.Encode(d); err != nil {
-			return fmt.Errorf("config: write default: %w", err)
-		}
-	}
-	if err := enc.Close(); err != nil {
-		return fmt.Errorf("config: write default: %w", err)
-	}
-	return nil
-}
-
-// Load builds a Config from the YAML file at path, or from the *.yaml and
-// *.yml files directly inside it if path is a directory. It does not read the
-// secret files that the configuration names.
-func Load(path string) (Config, error) {
-	files, err := configFiles(path)
-	if err != nil {
-		return Config{}, err
-	}
-	l := &loader{
-		cfg: Config{
-			JournalDir: defaultJournalDir,
-			StateDir:   defaultStateDir,
-			LogLevel:   slog.LevelInfo,
-		},
-		seen: make(map[string]string),
-	}
-	for _, f := range files {
-		if err := l.loadFile(f); err != nil {
-			return Config{}, err
-		}
-	}
-	if _, ok := l.seen[kindDiscordNotifier]; !ok {
-		return Config{}, fmt.Errorf("config: %s: no %s document", path, kindDiscordNotifier)
-	}
-	if l.cfg.SSH == nil && l.cfg.SecUpdate == nil && l.cfg.UnitFail == nil {
-		return Config{}, fmt.Errorf("config: %s: no %s, %s or %s document", path, kindSSHLoginAlert, kindSecurityUpdateAlert, kindUnitFailureAlert)
-	}
-	return l.cfg, nil
-}
-
-func configFiles(path string) ([]string, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, fmt.Errorf("config: %w", err)
-	}
-	if !info.IsDir() {
-		return []string{path}, nil
-	}
-	entries, err := os.ReadDir(path)
-	if err != nil {
-		return nil, fmt.Errorf("config: %w", err)
-	}
-	var files []string
-	for _, e := range entries {
-		name := e.Name()
-		if strings.HasPrefix(name, ".") || !e.Type().IsRegular() {
-			continue
-		}
-		if ext := filepath.Ext(name); ext == ".yaml" || ext == ".yml" {
-			files = append(files, filepath.Join(path, name))
-		}
-	}
-	if len(files) == 0 {
-		return nil, fmt.Errorf("config: %s: no *.yaml or *.yml files", path)
-	}
-	return files, nil
-}
-
-// appliers maps each kind to the function that validates its spec and
-// stores the result in a Config.
-var appliers = map[string]func(*Config, *yaml.Node) error{
+// appliers maps each kind to the function that decodes the next document of
+// a decoder as that kind, validates its spec and stores the result in a
+// Config.
+var appliers = map[string]func(*Config, *yaml.Decoder) error{
 	kindAgent:               applyAgent,
 	kindDiscordNotifier:     applyDiscordNotifier,
 	kindHeartbeat:           applyHeartbeat,
@@ -248,30 +136,20 @@ var appliers = map[string]func(*Config, *yaml.Node) error{
 	kindUnitFailureAlert:    applyUnitFailureAlert,
 }
 
-// loader accumulates the documents of all files into a Config.
-type loader struct {
-	cfg Config
-	// seen maps each kind to the file that defined it.
-	seen map[string]string
-}
+var kindList = strings.Join(slices.Sorted(maps.Keys(appliers)), ", ")
 
-func (l *loader) loadFile(name string) error {
-	data, err := readConfigFile(name)
+// Load builds a Config from the YAML file at path. It does not read the
+// secret files.
+func Load(path string) (Config, error) {
+	data, err := readConfigFile(path)
 	if err != nil {
-		return fmt.Errorf("config: %w", err)
+		return Config{}, fmt.Errorf("config: %w", err)
 	}
-	dec := yaml.NewDecoder(bytes.NewReader(data))
-	for {
-		var node yaml.Node
-		if err := dec.Decode(&node); errors.Is(err, io.EOF) {
-			return nil
-		} else if err != nil {
-			return fmt.Errorf("config: %s: %w", name, err)
-		}
-		if err := l.apply(name, &node); err != nil {
-			return fmt.Errorf("config: %s: %w", name, err)
-		}
+	cfg, err := parse(data)
+	if err != nil {
+		return Config{}, fmt.Errorf("config: %s: %w", path, err)
 	}
+	return cfg, nil
 }
 
 func readConfigFile(name string) ([]byte, error) {
@@ -280,6 +158,13 @@ func readConfigFile(name string) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("%s is a directory, want a file", name)
+	}
 	data, err := io.ReadAll(io.LimitReader(f, maxConfigFileSize+1))
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", name, err)
@@ -290,85 +175,126 @@ func readConfigFile(name string) ([]byte, error) {
 	return data, nil
 }
 
-// isEmptyDocument reports whether n is a document without content, such as
-// the one between two consecutive separators.
-func isEmptyDocument(n *yaml.Node) bool {
+// parse decodes every document of data twice in lockstep: headers reads the
+// apiVersion and kind, which select the type that docs then decodes the same
+// document into. Only docs rejects unknown keys, because a yaml.Node cannot be
+// decoded with KnownFields.
+func parse(data []byte) (Config, error) {
+	cfg := Config{
+		JournalDir: defaultJournalDir,
+		StateDir:   defaultStateDir,
+		LogLevel:   slog.LevelInfo,
+	}
+	headers := yaml.NewDecoder(bytes.NewReader(data))
+	docs := yaml.NewDecoder(bytes.NewReader(data))
+	docs.KnownFields(true)
+	seen := make(map[string]bool)
+	for {
+		var node yaml.Node
+		if err := headers.Decode(&node); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			return Config{}, yamlError(err)
+		}
+		root := documentRoot(&node)
+		if root == nil {
+			if err := docs.Decode(&yaml.Node{}); err != nil {
+				return Config{}, yamlError(err)
+			}
+			continue
+		}
+		if root.Kind != yaml.MappingNode {
+			return Config{}, fmt.Errorf("line %d: document is not a mapping", root.Line)
+		}
+		var h header
+		if err := root.Decode(&h); err != nil {
+			return Config{}, yamlError(err)
+		}
+		if h.APIVersion != APIVersion {
+			return Config{}, fmt.Errorf("line %d: unsupported apiVersion (want %s)", root.Line, APIVersion)
+		}
+		apply, ok := appliers[h.Kind]
+		if !ok {
+			return Config{}, fmt.Errorf("line %d: unknown kind (want one of %s)", root.Line, kindList)
+		}
+		if seen[h.Kind] {
+			return Config{}, fmt.Errorf("line %d: %s defined more than once", root.Line, h.Kind)
+		}
+		seen[h.Kind] = true
+		if err := apply(&cfg, docs); err != nil {
+			return Config{}, fmt.Errorf("%s document at line %d: %w", h.Kind, root.Line, err)
+		}
+	}
+	if !seen[kindDiscordNotifier] {
+		return Config{}, fmt.Errorf("no %s document", kindDiscordNotifier)
+	}
+	if cfg.SSH == nil && cfg.SecUpdate == nil && cfg.UnitFail == nil {
+		return Config{}, fmt.Errorf("no %s, %s or %s document", kindSSHLoginAlert, kindSecurityUpdateAlert, kindUnitFailureAlert)
+	}
+	return cfg, nil
+}
+
+// documentRoot returns the content of the document node n, or nil if the
+// document is empty or null.
+func documentRoot(n *yaml.Node) *yaml.Node {
 	if len(n.Content) == 0 {
-		return true
-	}
-	c := n.Content[0]
-	return c.Kind == yaml.ScalarNode && c.Tag == "!!null" && c.Value == ""
-}
-
-func (l *loader) apply(file string, doc *yaml.Node) error {
-	if isEmptyDocument(doc) {
 		return nil
 	}
-	root := doc.Content[0]
-	if root.Kind != yaml.MappingNode {
-		return fmt.Errorf("line %d: document is not a mapping", root.Line)
+	root := n.Content[0]
+	if root.Kind == yaml.ScalarNode && root.ShortTag() == "!!null" {
+		return nil
 	}
-	var h header
-	if err := checkKeys[header](root); err != nil {
+	return root
+}
+
+// yamlError replaces each message of a *yaml.TypeError with its line and a
+// fixed reason. The messages quote keys and values from the file, and a
+// misplaced secret must not reach the logs.
+func yamlError(err error) error {
+	var te *yaml.TypeError
+	if !errors.As(err, &te) {
 		return err
 	}
-	if err := root.Decode(&h); err != nil {
-		return err
+	msgs := make([]string, len(te.Errors))
+	for i, m := range te.Errors {
+		var line int
+		if _, err := fmt.Sscanf(m, "line %d:", &line); err != nil {
+			msgs[i] = typeErrorReason(m)
+			continue
+		}
+		msgs[i] = fmt.Sprintf("line %d: %s", line, typeErrorReason(m))
 	}
-	if h.APIVersion != APIVersion {
-		return fmt.Errorf("line %d: unsupported apiVersion %q (want %s)", root.Line, h.APIVersion, APIVersion)
+	return errors.New(strings.Join(msgs, "; "))
+}
+
+func typeErrorReason(msg string) string {
+	switch {
+	case strings.Contains(msg, " not found in type "):
+		return "unknown field"
+	case strings.Contains(msg, " already defined at line "), strings.Contains(msg, " already set in type "):
+		return "duplicate key"
+	case strings.Contains(msg, "cannot unmarshal "):
+		return "value has the wrong type"
+	default:
+		return "invalid value"
 	}
-	applyKind, ok := appliers[h.Kind]
-	if !ok {
-		return fmt.Errorf("line %d: unknown kind %q", root.Line, h.Kind)
+}
+
+// decodeSpec decodes the next document of dec as a document[S] whose spec
+// starts from *spec, and stores the decoded spec in *spec. An absent or null
+// spec leaves *spec unchanged.
+func decodeSpec[S any](dec *yaml.Decoder, spec *S) error {
+	doc := document[S]{Spec: *spec}
+	if err := dec.Decode(&doc); err != nil {
+		return yamlError(err)
 	}
-	if first, dup := l.seen[h.Kind]; dup {
-		return fmt.Errorf("%s: defined more than once (first in %s)", h.Kind, first)
-	}
-	l.seen[h.Kind] = file
-	if err := applyKind(&l.cfg, &h.Spec); err != nil {
-		return fmt.Errorf("%s: %w", h.Kind, err)
-	}
+	*spec = doc.Spec
 	return nil
 }
 
-// checkKeys rejects mapping keys of n that T has no field for. yaml.Node.Decode
-// ignores unknown keys, unlike a yaml.Decoder with KnownFields set.
-func checkKeys[T any](n *yaml.Node) error {
-	t := reflect.TypeFor[T]()
-	known := make(map[string]bool, t.NumField())
-	for i := range t.NumField() {
-		name, _, _ := strings.Cut(t.Field(i).Tag.Get("yaml"), ",")
-		known[name] = true
-	}
-	for i := 0; i+1 < len(n.Content); i += 2 {
-		if k := n.Content[i]; !known[k.Value] {
-			return fmt.Errorf("line %d: unknown field %q", k.Line, k.Value)
-		}
-	}
-	return nil
-}
-
-// decodeSpec decodes n into dst, which holds the defaults. An absent or empty
-// spec leaves the defaults in place.
-func decodeSpec[T any](n *yaml.Node, dst *T) error {
-	for n.Kind == yaml.AliasNode {
-		n = n.Alias
-	}
-	if n.Kind == 0 || n.Tag == "!!null" {
-		return nil
-	}
-	if n.Kind == yaml.MappingNode {
-		if err := checkKeys[T](n); err != nil {
-			return err
-		}
-	}
-	return n.Decode(dst)
-}
-
-func applyAgent(c *Config, n *yaml.Node) error {
-	spec := defaultAgentSpec()
-	if err := decodeSpec(n, &spec); err != nil {
+func applyAgent(c *Config, dec *yaml.Decoder) error {
+	spec := agentSpec{LogLevel: defaultLogLevel, JournalDir: defaultJournalDir, StateDir: defaultStateDir}
+	if err := decodeSpec(dec, &spec); err != nil {
 		return err
 	}
 	level, err := parseLevel(spec.LogLevel)
@@ -385,33 +311,22 @@ func applyAgent(c *Config, n *yaml.Node) error {
 	return nil
 }
 
-func applyDiscordNotifier(c *Config, n *yaml.Node) error {
-	spec := discordNotifierSpec{WebhookURLSecret: defaultWebhookSecret}
-	if err := decodeSpec(n, &spec); err != nil {
+func applyDiscordNotifier(_ *Config, dec *yaml.Decoder) error {
+	return decodeSpec(dec, &struct{}{})
+}
+
+func applyHeartbeat(c *Config, dec *yaml.Decoder) error {
+	if err := decodeSpec(dec, &struct{}{}); err != nil {
 		return err
 	}
-	if err := checkSecretName(spec.WebhookURLSecret); err != nil {
-		return fmt.Errorf("spec.webhookURLSecret: %w", err)
-	}
-	c.DiscordWebhookFile = SecretDir + "/" + spec.WebhookURLSecret
+	c.Heartbeat = true
 	return nil
 }
 
-func applyHeartbeat(c *Config, n *yaml.Node) error {
-	spec := heartbeatSpec{PingURLSecret: defaultHeartbeatSecret}
-	if err := decodeSpec(n, &spec); err != nil {
-		return err
-	}
-	if err := checkSecretName(spec.PingURLSecret); err != nil {
-		return fmt.Errorf("spec.pingURLSecret: %w", err)
-	}
-	c.HeartbeatURLFile = SecretDir + "/" + spec.PingURLSecret
-	return nil
-}
-
-func applySSHLoginAlert(c *Config, n *yaml.Node) error {
-	spec := defaultSSHLoginAlertSpec()
-	if err := decodeSpec(n, &spec); err != nil {
+func applySSHLoginAlert(c *Config, dec *yaml.Decoder) error {
+	def := sshlogin.DefaultConfig()
+	spec := sshLoginAlertSpec{Units: def.Units, Comms: def.Comms, Exes: def.Exes}
+	if err := decodeSpec(dec, &spec); err != nil {
 		return err
 	}
 	if err := checkList("units", spec.Units, nil); err != nil {
@@ -427,9 +342,10 @@ func applySSHLoginAlert(c *Config, n *yaml.Node) error {
 	return nil
 }
 
-func applySecurityUpdateAlert(c *Config, n *yaml.Node) error {
-	spec := defaultSecurityUpdateAlertSpec()
-	if err := decodeSpec(n, &spec); err != nil {
+func applySecurityUpdateAlert(c *Config, dec *yaml.Decoder) error {
+	cfg := secupdate.DefaultConfig()
+	spec := securityUpdateAlertSpec{Units: cfg.Units, Comms: cfg.Comms}
+	if err := decodeSpec(dec, &spec); err != nil {
 		return err
 	}
 	if err := checkList("units", spec.Units, nil); err != nil {
@@ -438,15 +354,14 @@ func applySecurityUpdateAlert(c *Config, n *yaml.Node) error {
 	if err := checkList("comms", spec.Comms, nil); err != nil {
 		return err
 	}
-	cfg := secupdate.DefaultConfig()
 	cfg.Units, cfg.Comms = spec.Units, spec.Comms
 	c.SecUpdate = &cfg
 	return nil
 }
 
-func applyUnitFailureAlert(c *Config, n *yaml.Node) error {
-	spec := defaultUnitFailureAlertSpec()
-	if err := decodeSpec(n, &spec); err != nil {
+func applyUnitFailureAlert(c *Config, dec *yaml.Decoder) error {
+	spec := unitFailureAlertSpec{Ignore: unitfail.DefaultConfig().Ignore}
+	if err := decodeSpec(dec, &spec); err != nil {
 		return err
 	}
 	for i, name := range spec.Ignore {
@@ -477,23 +392,6 @@ func checkList(field string, items []string, check func(string) error) error {
 		}
 		if err := check(item); err != nil {
 			return fmt.Errorf("spec.%s[%d]: %w", field, i, err)
-		}
-	}
-	return nil
-}
-
-// checkSecretName reports why name is not usable as a file name under
-// SecretDir. The error omits name because a secret value pasted in place of
-// the name would otherwise end up in the logs.
-func checkSecretName(name string) error {
-	if name == "" || len(name) > maxSecretNameLen {
-		return fmt.Errorf("secret name length %d is out of range", len(name))
-	}
-	for i := range len(name) {
-		c := name[i]
-		alnum := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
-		if !alnum && (i == 0 || !strings.ContainsRune("._-", rune(c))) {
-			return fmt.Errorf("invalid secret name: character %d is not allowed (want letters, digits, '.', '_' or '-', starting with a letter or digit)", i+1)
 		}
 	}
 	return nil
@@ -547,7 +445,7 @@ func parseLevel(v string) (slog.Level, error) {
 	case "error":
 		return slog.LevelError, nil
 	default:
-		return 0, fmt.Errorf("unknown level %q (want debug, info, warn or error)", v)
+		return 0, errors.New("unknown level (want debug, info, warn or error)")
 	}
 }
 

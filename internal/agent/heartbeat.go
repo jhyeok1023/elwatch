@@ -26,9 +26,8 @@ func WithHeartbeat(h Heartbeat) Option {
 }
 
 // heartbeatDue reports whether the last heartbeat attempt, successful or not,
-// is at least heartbeatInterval old. Every heartbeat goes through this limit
-// except the ping after a recovery, so the service's limit of five requests
-// per minute is never reached.
+// is at least heartbeatInterval old. Every heartbeat goes through this limit,
+// so the service's limit of five requests per minute is never reached.
 func (a *Agent) heartbeatDue() bool {
 	return a.now().Sub(a.lastHeartbeat) >= heartbeatInterval
 }
@@ -40,14 +39,9 @@ func (a *Agent) tickHeartbeat(ctx context.Context) {
 		return
 	}
 	start := a.now()
-	a.ping(ctx)
-	a.extendIdle(a.now().Sub(start))
-}
-
-func (a *Agent) ping(ctx context.Context) {
-	a.lastHeartbeat = a.now()
-	a.failSignalled = false
+	a.lastHeartbeat = start
 	a.logHeartbeatError(a.heartbeat.Ping(ctx))
+	a.extendIdle(a.now().Sub(start))
 }
 
 // signalStalled sends a failure signal if delivery has kept failing since
@@ -58,17 +52,7 @@ func (a *Agent) signalStalled(ctx context.Context, firstFailure time.Time) {
 		return
 	}
 	a.lastHeartbeat = a.now()
-	a.failSignalled = true
 	a.logHeartbeatError(a.heartbeat.Fail(ctx))
-}
-
-// signalRecovered sends a ping right away if a failure signal is outstanding,
-// so that the service does not stay failed until the next tick.
-func (a *Agent) signalRecovered(ctx context.Context) {
-	if !a.failSignalled || ctx.Err() != nil {
-		return
-	}
-	a.ping(ctx)
 }
 
 // logHeartbeatError logs err without interrupting the agent. Heartbeat
