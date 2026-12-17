@@ -14,6 +14,7 @@ import (
 	"github.com/jhyeok1023/elwatch/internal/secupdate"
 	"github.com/jhyeok1023/elwatch/internal/sshlogin"
 	"github.com/jhyeok1023/elwatch/internal/state"
+	"github.com/jhyeok1023/elwatch/internal/unitfail"
 )
 
 const (
@@ -26,6 +27,13 @@ const (
 	// is half a day short of a week because the start of the daily dnf run is
 	// randomized, and a run slightly early on day 7 must not slip to day 8.
 	reminderInterval = 7*24*time.Hour - 12*time.Hour
+
+	// unitFailureInterval is how long after a notified failure further
+	// failures of the same unit stay silent.
+	unitFailureInterval = 10 * time.Minute
+
+	// maxTrackedUnits bounds the memory used to remember notified units.
+	maxTrackedUnits = 1024
 )
 
 // Source supplies journal entries in order.
@@ -68,10 +76,11 @@ func WithSleep(sleep func(ctx context.Context, d time.Duration) error) Option {
 	return func(a *Agent) { a.sleep = sleep }
 }
 
-// Agent reads journal entries and sends a notification for each SSH login
-// and each finished security update report. A report that lists the same
-// packages as the last delivered one is skipped until a weekly reminder is
-// due.
+// Agent reads journal entries and sends a notification for each SSH login,
+// each systemd unit failure and each finished security update report. A unit
+// that fails again within unitFailureInterval of its last notified failure is
+// not notified again. A report that lists the same packages as the last
+// delivered one is skipped until a weekly reminder is due.
 //
 // Delivery is at-least-once. The cursor is saved only after an entry has been
 // processed and no dnf run is buffered, because a buffered run would be lost
@@ -86,6 +95,7 @@ func WithSleep(sleep func(ctx context.Context, d time.Duration) error) Option {
 type Agent struct {
 	ssh          *sshlogin.Parser
 	updates      *secupdate.Collector
+	units        *unitfail.Parser
 	source       Source
 	store        CursorStore
 	notices      NoticeStore
@@ -102,13 +112,18 @@ type Agent struct {
 	// lastNotice is the last delivered update notice. It is kept in memory so
 	// that a failing store does not bring back daily repeats.
 	lastNotice state.Notice
+
+	// failedUnits maps a unit to the journal time of its last notified
+	// failure. It is kept only in memory.
+	failedUnits map[string]time.Time
 }
 
 // New returns an Agent that reads from source and notifies through notifier.
-func New(ssh *sshlogin.Parser, updates *secupdate.Collector, source Source, store CursorStore, notices NoticeStore, notifier notify.Notifier, logger *slog.Logger, opts ...Option) *Agent {
+func New(ssh *sshlogin.Parser, updates *secupdate.Collector, units *unitfail.Parser, source Source, store CursorStore, notices NoticeStore, notifier notify.Notifier, logger *slog.Logger, opts ...Option) *Agent {
 	a := &Agent{
 		ssh:          ssh,
 		updates:      updates,
+		units:        units,
 		source:       source,
 		store:        store,
 		notices:      notices,
@@ -117,6 +132,7 @@ func New(ssh *sshlogin.Parser, updates *secupdate.Collector, source Source, stor
 		tickInterval: defaultTickInterval,
 		now:          time.Now,
 		sleep:        sleepContext,
+		failedUnits:  make(map[string]time.Time),
 	}
 	for _, opt := range opts {
 		opt(a)
@@ -187,6 +203,7 @@ func (a *Agent) read(ctx context.Context, out chan<- nextResult) {
 
 func (a *Agent) handle(ctx context.Context, e journal.Entry) {
 	a.handleSSH(ctx, e)
+	a.handleUnitFailure(ctx, e)
 	a.addUpdate(e)
 	a.flush(ctx)
 	if ctx.Err() != nil {
@@ -209,6 +226,67 @@ func (a *Agent) handleSSH(ctx context.Context, e journal.Entry) {
 	case ok:
 		a.send(ctx, sshMessage(ev))
 	}
+}
+
+func (a *Agent) handleUnitFailure(ctx context.Context, e journal.Entry) {
+	ev, ok, err := a.units.Parse(e)
+	switch {
+	case errors.Is(err, unitfail.ErrUntrustedSource):
+		a.logger.Warn("possible spoofed unit failure log", "err", err)
+	case err != nil:
+		a.logger.Warn("malformed unit failure log", "err", err)
+		a.send(ctx, rawUnitFailureMessage(e))
+	case ok:
+		if last, suppressed := a.recentFailure(ev); suppressed {
+			a.logger.Info("unit failure suppressed", "unit", ev.Unit, "result", ev.Result, "last_notified", last)
+			return
+		}
+		a.send(ctx, unitFailureMessage(ev))
+		a.recordFailure(ev)
+	}
+}
+
+// recentFailure reports whether ev repeats a failure of the same unit that
+// was notified less than unitFailureInterval earlier, and when that was. A
+// last failure later than ev means the clock was set back; it is not trusted,
+// because it could silence a unit indefinitely.
+func (a *Agent) recentFailure(ev unitfail.Event) (last time.Time, suppressed bool) {
+	last, ok := a.failedUnits[ev.Unit]
+	if !ok {
+		return time.Time{}, false
+	}
+	elapsed := ev.Time.Sub(last)
+	return last, elapsed >= 0 && elapsed < unitFailureInterval
+}
+
+// recordFailure remembers the time of a notified failure. A message that
+// could not be delivered is recorded too, because it would be rejected again.
+func (a *Agent) recordFailure(ev unitfail.Event) {
+	if _, ok := a.failedUnits[ev.Unit]; !ok && len(a.failedUnits) >= maxTrackedUnits {
+		a.evictFailures(ev.Time)
+	}
+	a.failedUnits[ev.Unit] = ev.Time
+}
+
+// evictFailures drops records that no longer suppress anything as of now and,
+// if the map is still full, the oldest record.
+func (a *Agent) evictFailures(now time.Time) {
+	for unit, t := range a.failedUnits {
+		if now.Sub(t) >= unitFailureInterval {
+			delete(a.failedUnits, unit)
+		}
+	}
+	if len(a.failedUnits) < maxTrackedUnits {
+		return
+	}
+	var oldest string
+	var oldestTime time.Time
+	for unit, t := range a.failedUnits {
+		if oldest == "" || t.Before(oldestTime) {
+			oldest, oldestTime = unit, t
+		}
+	}
+	delete(a.failedUnits, oldest)
 }
 
 func (a *Agent) addUpdate(e journal.Entry) {

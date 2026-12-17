@@ -10,6 +10,7 @@ import (
 
 	"github.com/jhyeok1023/elwatch/internal/secupdate"
 	"github.com/jhyeok1023/elwatch/internal/sshlogin"
+	"github.com/jhyeok1023/elwatch/internal/unitfail"
 )
 
 func env(m map[string]string) func(string) string {
@@ -27,6 +28,7 @@ func TestLoadDefaults(t *testing.T) {
 		DiscordWebhookFile: "/run/elwatch/discord-webhook",
 		SSH:                sshlogin.DefaultConfig(),
 		SecUpdate:          secupdate.DefaultConfig(),
+		UnitFail:           unitfail.DefaultConfig(),
 		LogLevel:           slog.LevelInfo,
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -44,6 +46,7 @@ func TestLoadOverrides(t *testing.T) {
 		"ELWATCH_SSH_EXES":             "/usr/sbin/sshd",
 		"ELWATCH_SECUPDATE_UNITS":      "a.service",
 		"ELWATCH_SECUPDATE_COMMS":      "x,y",
+		"ELWATCH_UNITFAIL_IGNORE":      "a.service, getty@tty1.service",
 		"ELWATCH_LOG_LEVEL":            "debug",
 	}))
 	if err != nil {
@@ -58,6 +61,9 @@ func TestLoadOverrides(t *testing.T) {
 	if want := []string{"x", "y"}; !reflect.DeepEqual(got.SecUpdate.Comms, want) {
 		t.Errorf("SecUpdate.Comms = %v, want %v", got.SecUpdate.Comms, want)
 	}
+	if want := []string{"a.service", "getty@tty1.service"}; !reflect.DeepEqual(got.UnitFail.Ignore, want) {
+		t.Errorf("UnitFail.Ignore = %v, want %v", got.UnitFail.Ignore, want)
+	}
 	if got.SecUpdate.IdleTimeout != secupdate.DefaultConfig().IdleTimeout {
 		t.Errorf("SecUpdate defaults not kept")
 	}
@@ -68,13 +74,16 @@ func TestLoadOverrides(t *testing.T) {
 
 func TestLoadInvalid(t *testing.T) {
 	tests := map[string]map[string]string{
-		"relative dir":   {"ELWATCH_STATE_DIR": "state"},
-		"control in dir": {"ELWATCH_JOURNAL_DIR": "/a\nb"},
-		"empty item":     {"ELWATCH_SSH_UNITS": "a,,b"},
-		"trailing comma": {"ELWATCH_SSH_COMMS": "a,"},
-		"control item":   {"ELWATCH_SECUPDATE_UNITS": "a\x00"},
-		"relative exe":   {"ELWATCH_SSH_EXES": "sshd"},
-		"bad level":      {"ELWATCH_LOG_LEVEL": "trace"},
+		"relative dir":      {"ELWATCH_STATE_DIR": "state"},
+		"control in dir":    {"ELWATCH_JOURNAL_DIR": "/a\nb"},
+		"empty item":        {"ELWATCH_SSH_UNITS": "a,,b"},
+		"trailing comma":    {"ELWATCH_SSH_COMMS": "a,"},
+		"control item":      {"ELWATCH_SECUPDATE_UNITS": "a\x00"},
+		"relative exe":      {"ELWATCH_SSH_EXES": "sshd"},
+		"unit without type": {"ELWATCH_UNITFAIL_IGNORE": "nginx"},
+		"unit with space":   {"ELWATCH_UNITFAIL_IGNORE": "a b.service"},
+		"empty unit item":   {"ELWATCH_UNITFAIL_IGNORE": "a.service,"},
+		"bad level":         {"ELWATCH_LOG_LEVEL": "trace"},
 	}
 	for name, m := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -87,7 +96,7 @@ func TestLoadInvalid(t *testing.T) {
 
 func TestLoadPathErrorHidesValue(t *testing.T) {
 	const url = "https://discord.com/api/webhooks/1/secret-token"
-	for _, name := range []string{"ELWATCH_DISCORD_WEBHOOK_FILE", "ELWATCH_STATE_DIR", "ELWATCH_SSH_EXES"} {
+	for _, name := range []string{"ELWATCH_DISCORD_WEBHOOK_FILE", "ELWATCH_STATE_DIR", "ELWATCH_SSH_EXES", "ELWATCH_UNITFAIL_IGNORE"} {
 		t.Run(name, func(t *testing.T) {
 			_, err := Load(env(map[string]string{name: url}))
 			if err == nil {

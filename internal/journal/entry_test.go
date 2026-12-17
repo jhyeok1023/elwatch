@@ -1,6 +1,9 @@
 package journal
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestSanitize(t *testing.T) {
 	tests := []struct{ name, in, want string }{
@@ -21,5 +24,18 @@ func TestSanitize(t *testing.T) {
 				t.Errorf("Sanitize(%q) = %q, want %q", tt.in, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestValidHost(t *testing.T) {
+	for _, h := range []string{"odyssey", "web-01.example.com", "A1"} {
+		if got := ValidHost(h); got != h {
+			t.Errorf("ValidHost(%q) = %q", h, got)
+		}
+	}
+	for _, h := range []string{"", "-web", "web*01", "web 01", "a\nb", strings.Repeat("a", 254)} {
+		if got := ValidHost(h); got != "" {
+			t.Errorf("ValidHost(%q) = %q, want empty", h, got)
+		}
 	}
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/jhyeok1023/elwatch/internal/secupdate"
 	"github.com/jhyeok1023/elwatch/internal/sshlogin"
 	"github.com/jhyeok1023/elwatch/internal/state"
+	"github.com/jhyeok1023/elwatch/internal/unitfail"
 )
 
 const (
@@ -214,7 +215,7 @@ func newHarness(t *testing.T, entries []journal.Entry, opts ...Option) *harness 
 			return time.Now().Add(h.offset)
 		}),
 	}, opts...)
-	h.agent = New(sshlogin.NewParser(sshlogin.DefaultConfig()), col, h.src, h.store, h.notices, h.notifier, logger, all...)
+	h.agent = New(sshlogin.NewParser(sshlogin.DefaultConfig()), col, unitfail.NewParser(unitfail.DefaultConfig()), h.src, h.store, h.notices, h.notifier, logger, all...)
 	return h
 }
 

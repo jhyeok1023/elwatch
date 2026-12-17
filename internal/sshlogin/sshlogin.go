@@ -33,8 +33,6 @@ var acceptedRE = regexp.MustCompile(
 
 var userRE = regexp.MustCompile(`\A[A-Za-z0-9._-]{1,31}\$?\z`)
 
-var hostRE = regexp.MustCompile(`\A[A-Za-z0-9]([A-Za-z0-9.-]{0,252})\z`)
-
 var allowedMethods = []string{
 	"publickey",
 	"password",
@@ -141,10 +139,7 @@ func (p *Parser) Parse(e journal.Entry) (Event, bool, error) {
 // hostname does not reject the event because the login itself is verified
 // and must still be reported.
 func ValidHost(h string) string {
-	if !hostRE.MatchString(h) {
-		return ""
-	}
-	return h
+	return journal.ValidHost(h)
 }
 
 func (p *Parser) checkSource(e journal.Entry) error {

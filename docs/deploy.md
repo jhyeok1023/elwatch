@@ -130,6 +130,18 @@ sudo systemctl restart elwatch.service
 
 패키지 목록이 지난 알림과 같으면 7일마다만 다시 알린다 (ADR 0008 참고). 건너뛴 실행은 로그에 `security updates unchanged, notification skipped`로 남는다. 마지막 알림 기록은 상태 볼륨의 `notice` 파일에 있다.
 
+### 유닛 실패 알림
+
+systemd 유닛이 실패하면 PID 1이 남기는 journal 엔트리(`MESSAGE_ID=d9b373ed...`, "Failed with result")로 감지한다 (ADR 0010). `init.scope`는 이미 읽고 있으므로 권한, 마운트, SELinux 규칙을 추가하지 않는다. 출처가 PID 1이 아닌 엔트리는 알리지 않고 `possible spoofed unit failure log` 경고만 남긴다.
+
+알리지 않을 유닛은 quadlet의 `Environment=`에 이름 그대로(완전 일치, 템플릿 인스턴스는 각각) 쉼표로 적는다.
+
+```ini
+Environment=ELWATCH_UNITFAIL_IGNORE=packagekit.service,getty@tty1.service
+```
+
+같은 유닛의 실패는 마지막으로 알린 실패로부터 10분 안이면 알리지 않고 `unit failure suppressed`로 로그에만 남긴다 (ADR 0011). 이 기록은 메모리에만 있다.
+
 ### journal은 재레이블하지 않는다
 
 `/var/log/journal`은 `:ro`만 쓰고 `:z`/`:Z`를 붙이지 않는다. 재레이블하면 journald 자체가 깨질 수 있다.
