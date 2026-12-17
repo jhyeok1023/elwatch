@@ -7,7 +7,8 @@
 ; Changes from the udica output, each confirmed by an AVC denial on the host:
 ;   - var_log_t file map: libsystemd reads journal files through mmap.
 ;   - var_log_t dir watch: libsystemd watches journal directories with inotify.
-;   - http_port_t name_connect: HTTPS to the Discord webhook.
+;   - http_port_t name_connect: HTTPS to the Discord webhook and the heartbeat
+;     endpoint (hc-ping.com).
 ; Removed from the udica output: var_log_t fifo_file and sock_file rules, as
 ; the journal directory contains neither.
 (block elwatch
