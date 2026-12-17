@@ -84,7 +84,7 @@ URL이 셸 히스토리에 남지 않도록 프롬프트로 입력받아 stdin�
 sudo bash -c 'read -rsp "Discord webhook URL: " url; echo; printf "%s" "$url" | podman secret create elwatch-discord-webhook -; unset url'
 ```
 
-교체할 때는 `podman secret create --replace`를 쓴다. secret 값은 저장소나 quadlet 파일에 넣지 않는다.
+교체할 때는 `podman secret create --replace`를 쓴다. secret 값은 저장소나 quadlet 파일에 넣지 않는다. secret 이름을 바꾸면 설정 YAML의 `DiscordNotifier.spec.webhookURLSecret`과 quadlet의 `Secret=` target도 같은 이름으로 바꾼다 (docs/configuration.md 참고).
 
 ## 4. Healthchecks.io 체크와 heartbeat secret 생성
 
@@ -99,13 +99,33 @@ sudo bash -c 'read -rsp "Discord webhook URL: " url; echo; printf "%s" "$url" | 
 sudo bash -c 'read -rsp "Healthchecks.io ping URL: " url; echo; printf "%s" "$url" | podman secret create elwatch-heartbeat-url -; unset url'
 ```
 
-ping URL은 인증 없이 쓸 수 있는 비밀 값이다. 저장소나 quadlet 파일에 넣지 않고, 교체할 때는 `podman secret create --replace`를 쓴다. 이 secret이 없거나 비어 있으면 에이전트는 시작하지 않는다.
+ping URL은 인증 없이 쓸 수 있는 비밀 값이다. 저장소나 quadlet 파일에 넣지 않고, 교체할 때는 `podman secret create --replace`를 쓴다. 설정에 `Heartbeat` 문서가 있는데 이 secret이 없거나 비어 있으면 에이전트는 시작하지 않는다. heartbeat를 쓰지 않으려면 `Heartbeat` 문서와 quadlet의 해당 `Secret=` 줄을 지운다. secret 이름을 바꾸면 `Heartbeat.spec.pingURLSecret`과 `Secret=` target도 같은 이름으로 바꾼다.
 
 - 정상 종료할 때는 신호를 보내지 않는다. 재시작은 grace 안에 끝나므로 알림이 오지 않는다.
 - 계획된 점검 전에는 대시보드에서 체크를 pause한다. 점검 뒤 에이전트의 다음 ping이 체크를 up으로 되돌린다.
 - 알림 전송이 첫 실패 후 1분 넘게 막히면 막힌 동안 1분마다 `/fail`을 보낸다. 전송이 복구되면 바로 ping을 보낸다.
 
-## 5. quadlet 설치와 시작
+## 5. 설정 파일 설치와 quadlet 설치
+
+### 5.1 설정 파일
+
+설정 형식과 필드는 [docs/configuration.md](configuration.md)에 있다. 예제 `deploy/config/elwatch.yaml`은 모든 기능을 기본값으로 켠다. 쓰지 않는 기능(예: heartbeat)의 문서는 지운다. 설정이 없으면 에이전트는 시작하지 않는다.
+
+SELinux Enforcing을 전제로, 디렉터리를 `container_file_t`로 영구 라벨링한다 (ADR 0014). `:Z`, `chcon`, `setenforce 0`은 쓰지 않는다.
+
+```sh
+sudo mkdir -p /etc/elwatch
+sudo chmod 0755 /etc/elwatch
+sudo install -o root -g root -m 0644 deploy/config/elwatch.yaml /etc/elwatch/elwatch.yaml
+sudo semanage fcontext -a -t container_file_t '/etc/elwatch(/.*)?'
+sudo restorecon -Rv /etc/elwatch
+ls -Zd /etc/elwatch
+ls -Z /etc/elwatch
+```
+
+설정을 고친 뒤에는 `sudo systemctl restart elwatch.service`로 재시작한다. 설정은 시작할 때만 읽는다.
+
+### 5.2 quadlet 설치와 시작
 
 먼저 8.1의 SELinux 정책을 적용한다. 정책 없이 시작하면 journal을 열지 못해 종료한다.
 
@@ -116,6 +136,12 @@ sudo systemctl start elwatch.service
 ```
 
 `[Install]`의 `WantedBy=multi-user.target`은 quadlet generator가 처리하므로 별도 `enable`이 필요 없다.
+
+시작한 뒤 `/etc/elwatch` 읽기가 거부되지 않았는지 확인한다. 거부는 8.3의 방법으로 확인한다.
+
+```sh
+sudo ausearch -m AVC,USER_AVC -ts recent
+```
 
 문법 검증(선택):
 
@@ -155,10 +181,15 @@ sudo systemctl restart elwatch.service
 
 systemd 유닛이 실패하면 PID 1이 남기는 journal 엔트리(`MESSAGE_ID=d9b373ed...`, "Failed with result")로 감지한다 (ADR 0011). `init.scope`는 이미 읽고 있으므로 권한, 마운트, SELinux 규칙을 추가하지 않는다. 출처가 PID 1이 아닌 엔트리는 알리지 않고 `possible spoofed unit failure log` 경고만 남긴다.
 
-알리지 않을 유닛은 quadlet의 `Environment=`에 이름 그대로(완전 일치, 템플릿 인스턴스는 각각) 쉼표로 적는다.
+알리지 않을 유닛은 설정의 `UnitFailureAlert` 문서에 이름 그대로(완전 일치, 템플릿 인스턴스는 각각) 적는다. 이 문서가 없으면 유닛 실패 알림 자체가 꺼진다.
 
-```ini
-Environment=ELWATCH_UNITFAIL_IGNORE=packagekit.service,getty@tty1.service
+```yaml
+apiVersion: elwatch/v1alpha1
+kind: UnitFailureAlert
+spec:
+  ignore:
+    - packagekit.service
+    - getty@tty1.service
 ```
 
 같은 유닛의 실패는 마지막으로 알린 실패로부터 10분 안이면 알리지 않고 `unit failure suppressed`로 로그에만 남긴다 (ADR 0012). 이 기록은 메모리에만 있다.
@@ -169,7 +200,7 @@ Environment=ELWATCH_UNITFAIL_IGNORE=packagekit.service,getty@tty1.service
 
 ### Secret 옵션
 
-`type=mount,uid=10001,gid=10001,mode=0400,target=...`을 쓴다. `quadlet -dryrun`이 이 값을 그대로 `podman run --secret`에 전달함을 확인했다.
+`type=mount,uid=10001,gid=10001,mode=0400,target=/run/elwatch/secrets/<secret 이름>`을 쓴다. target의 이름은 설정 YAML의 secret 이름과 같아야 한다. `quadlet -dryrun`이 `type=mount,uid=10001,gid=10001,mode=0400,target=...` 형식을 그대로 `podman run --secret`에 전달함을 확인했다.
 
 ## 8. SELinux 정책
 
@@ -192,7 +223,8 @@ sudo semodule -l | grep -E '^(elwatch|base_container)$'
 ### 8.2 허용 범위
 
 - `var_log_t`: 디렉터리와 파일 읽기, 파일 mmap(libsystemd), 디렉터리 inotify 감시. 쓰기·생성·삭제는 없다. 마운트가 `/var/log/journal`뿐이라 다른 로그에는 닿지 않는다.
-- `container_file_t`: 상태 볼륨과 secret 읽기·쓰기. 기본 템플릿의 `mcs_constrained_type` 때문에 이 컨테이너의 MCS 카테고리가 붙은 파일로 제한된다.
+- `container_file_t`: 상태 볼륨과 secret 읽기·쓰기. 기본 템플릿의 `mcs_constrained_type` 때문에 이 컨테이너의 MCS 카테고리가 붙은 파일로 제한된다. 카테고리가 없는 파일은 아래 `/etc/elwatch` 항목을 참고한다.
+- `/etc/elwatch`: 호스트 디렉터리를 `:ro`로 마운트한다. 파일은 `container_file_t`로 라벨링하며 읽기만 한다. `elwatch.cil`은 바꾸지 않았고, MCS 카테고리가 없는 파일을 읽을 수 있는지는 5.2의 AVC 확인으로 호스트에서 확인한다.
 - `http_port_t` `name_connect`: Discord 웹훅과 Healthchecks.io heartbeat(`hc-ping.com:443`)의 HTTPS 연결. `http_port_t`에 묶인 다른 포트(80, 8443 등)도 SELinux상 허용되지만 프로그램은 https 웹훅 URL과 https ping URL만 받는다. listen/bind는 허용하지 않는다.
 
 ### 8.3 거부가 생길 때

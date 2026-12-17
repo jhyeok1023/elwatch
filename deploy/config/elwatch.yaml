@@ -1,0 +1,44 @@
+# Example elwatch configuration: every kind at its default value.
+# Install as /etc/elwatch/elwatch.yaml; see docs/configuration.md.
+# Removing an alert document disables that alert.
+apiVersion: elwatch/v1alpha1
+kind: Agent
+spec:
+  logLevel: info
+  journalDir: /var/log/journal
+  stateDir: /var/lib/elwatch
+---
+# The secret name must match the Secret= line in the quadlet file.
+apiVersion: elwatch/v1alpha1
+kind: DiscordNotifier
+spec:
+  webhookURLSecret: elwatch-discord-webhook
+---
+# Remove this document (and its Secret= line) to disable heartbeat.
+apiVersion: elwatch/v1alpha1
+kind: Heartbeat
+spec:
+  pingURLSecret: elwatch-heartbeat-url
+---
+apiVersion: elwatch/v1alpha1
+kind: SSHLoginAlert
+spec:
+  units:
+    - sshd.service
+  comms:
+    - sshd-session
+  exes:
+    - /usr/libexec/openssh/sshd-session
+---
+apiVersion: elwatch/v1alpha1
+kind: SecurityUpdateAlert
+spec:
+  units:
+    - dnf-automatic-notifyonly.service
+  comms:
+    - dnf-automatic
+---
+apiVersion: elwatch/v1alpha1
+kind: UnitFailureAlert
+spec:
+  ignore: []

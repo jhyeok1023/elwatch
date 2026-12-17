@@ -19,7 +19,7 @@ func (a *Agent) send(ctx context.Context, m notify.Message) bool {
 	// No entries are received while send blocks, so that time must not count
 	// as silence of a buffered dnf run.
 	start := a.now()
-	defer func() { a.updates.ExtendIdle(a.now().Sub(start)) }()
+	defer func() { a.extendIdle(a.now().Sub(start)) }()
 
 	backoff := initialBackoff
 	rejections := 0

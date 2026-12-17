@@ -41,7 +41,7 @@ func (a *Agent) tickHeartbeat(ctx context.Context) {
 	}
 	start := a.now()
 	a.ping(ctx)
-	a.updates.ExtendIdle(a.now().Sub(start))
+	a.extendIdle(a.now().Sub(start))
 }
 
 func (a *Agent) ping(ctx context.Context) {

@@ -1,13 +1,21 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
+	"github.com/jhyeok1023/elwatch/internal/config"
 	"github.com/jhyeok1023/elwatch/internal/journal"
+	"github.com/jhyeok1023/elwatch/internal/secupdate"
+	"github.com/jhyeok1023/elwatch/internal/sshlogin"
+	"github.com/jhyeok1023/elwatch/internal/unitfail"
 )
 
 type fakeSeeker struct {
@@ -49,6 +57,111 @@ func TestSeek(t *testing.T) {
 			}
 			if !slices.Equal(s.calls, tt.wantCalls) {
 				t.Errorf("Seek calls = %q, want %q", s.calls, tt.wantCalls)
+			}
+		})
+	}
+}
+
+func TestJournalUnits(t *testing.T) {
+	ssh := &sshlogin.Config{Units: []string{"sshd.service", "shared.service"}}
+	upd := &secupdate.Config{Units: []string{"dnf.service", "shared.service"}}
+	tests := []struct {
+		name string
+		cfg  config.Config
+		want []string
+	}{
+		{"none", config.Config{}, nil},
+		{"ssh only", config.Config{SSH: ssh}, []string{"shared.service", "sshd.service"}},
+		{"secupdate only", config.Config{SecUpdate: upd}, []string{"dnf.service", "init.scope", "shared.service"}},
+		{"unitfail only", config.Config{UnitFail: &unitfail.Config{}}, []string{"init.scope"}},
+		{"ssh and unitfail", config.Config{SSH: ssh, UnitFail: &unitfail.Config{}}, []string{"init.scope", "shared.service", "sshd.service"}},
+		{
+			"all",
+			config.Config{SSH: ssh, SecUpdate: upd, UnitFail: &unitfail.Config{}},
+			[]string{"dnf.service", "init.scope", "shared.service", "sshd.service"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := journalUnits(tt.cfg); !slices.Equal(got, tt.want) {
+				t.Errorf("journalUnits = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func cli(args ...string) (code int, stdout, stderr string) {
+	var out, errOut bytes.Buffer
+	code = runCLI(args, &out, &errOut)
+	return code, out.String(), errOut.String()
+}
+
+func writeConfig(t *testing.T, content string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "c.yaml")
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestValidate(t *testing.T) {
+	const header = "apiVersion: elwatch/v1alpha1\nkind: "
+	good := header + "DiscordNotifier\n---\n" + header + "UnitFailureAlert\n"
+	tests := []struct {
+		name       string
+		config     string
+		wantCode   int
+		wantStdout string
+		wantStderr string
+	}{
+		{"valid", good, 0, "enabled features: UnitFailureAlert\nconfiguration is valid\n", ""},
+		{"invalid", good + "---\n" + header + "SSHLoginAlert\nspec:\n  exes: [sshd]\n", 1, "", "SSHLoginAlert: spec.exes[0]: path is not absolute"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			code, stdout, stderr := cli("validate", "-f", writeConfig(t, tt.config))
+			if code != tt.wantCode || stdout != tt.wantStdout || !strings.Contains(stderr, tt.wantStderr) {
+				t.Errorf("validate = %d, %q, %q; want %d, %q, stderr containing %q", code, stdout, stderr, tt.wantCode, tt.wantStdout, tt.wantStderr)
+			}
+		})
+	}
+}
+
+func TestValidateMissingFile(t *testing.T) {
+	code, stdout, stderr := cli("validate", "-f", filepath.Join(t.TempDir(), "missing.yaml"))
+	if code != 1 || stdout != "" || stderr == "" {
+		t.Errorf("validate = %d, %q, %q; want 1, empty stdout and an error", code, stdout, stderr)
+	}
+}
+
+func TestConfigDefaultRoundTrip(t *testing.T) {
+	code, defaults, stderr := cli("config", "default")
+	if code != 0 || stderr != "" {
+		t.Fatalf("config default = %d, %q", code, stderr)
+	}
+	code, stdout, stderr := cli("validate", "-f", writeConfig(t, defaults))
+	want := "enabled features: SSHLoginAlert, SecurityUpdateAlert, UnitFailureAlert, Heartbeat\nconfiguration is valid\n"
+	if code != 0 || stdout != want || stderr != "" {
+		t.Errorf("validate = %d, %q, %q; want 0, %q", code, stdout, stderr, want)
+	}
+}
+
+func TestUsageErrors(t *testing.T) {
+	tests := map[string][]string{
+		"unknown command":     {"frobnicate"},
+		"unknown flag":        {"validate", "-x"},
+		"unknown run flag":    {"run", "-x"},
+		"leading flag":        {"-x"},
+		"extra argument":      {"validate", "a", "b"},
+		"config without name": {"config"},
+		"config unknown name": {"config", "other"},
+	}
+	for name, args := range tests {
+		t.Run(name, func(t *testing.T) {
+			code, stdout, stderr := cli(args...)
+			if code != 2 || stdout != "" || !strings.Contains(stderr, "usage:") {
+				t.Errorf("runCLI(%q) = %d, %q, %q; want 2, empty stdout and usage", args, code, stdout, stderr)
 			}
 		})
 	}
