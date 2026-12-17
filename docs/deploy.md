@@ -103,7 +103,17 @@ ping URL은 인증 없이 쓸 수 있는 비밀 값이다. 저장소나 quadlet 
 
 - 정상 종료할 때는 신호를 보내지 않는다. 재시작은 grace 안에 끝나므로 알림이 오지 않는다.
 - 계획된 점검 전에는 대시보드에서 체크를 pause한다. 점검 뒤 에이전트의 다음 ping이 체크를 up으로 되돌린다.
-- 알림 전송이 첫 실패 후 1분 넘게 막히면 막힌 동안 1분마다 `/fail`을 보낸다. 전송이 복구되면 바로 ping을 보낸다.
+- 알림 전송이 첫 실패 후 1분 넘게 막히면 막힌 동안 1분마다 `/fail`을 보낸다. 전송이 복구되면 약 1분 안에 나가는 다음 정기 ping으로 체크가 up으로 돌아온다.
+
+heartbeat는 에이전트의 메인 루프가 돌고 있다는 것만 알린다. journal을 계속 읽고 있다는 뜻은 아니다. 에러 없이 읽기가 멈추면(예: 새로 회전된 journal 파일을 컨테이너가 읽지 못할 때) ping은 계속 나간다. 에이전트 로그에는 처리한 엔트리가 남지 않으므로, 상태 볼륨의 커서 이후 호스트 journal에 엔트리가 쌓여 있는지로 확인한다.
+
+```sh
+dir=$(sudo podman volume inspect --format '{{.Mountpoint}}' systemd-elwatch-state)
+sudo journalctl --after-cursor="$(sudo cat "$dir/cursor")" _SYSTEMD_UNIT=sshd.service
+sudo ausearch -m AVC,USER_AVC -ts recent
+```
+
+SSH 로그인 알림을 켠 경우, `journalctl`이 몇 분 지난 sshd 엔트리를 보여 주면 에이전트가 그 엔트리를 아직 처리하지 않은 것이다. dnf-automatic 실행이 버퍼에 있는 동안은 커서를 저장하지 않으므로 커서가 잠시 뒤처질 수 있다. 읽기 거부는 `ausearch`의 AVC로 확인한다 (8.3 참고).
 
 ## 5. 설정 파일 설치와 quadlet 설치
 
@@ -181,7 +191,7 @@ sudo systemctl restart elwatch.service
 
 systemd 유닛이 실패하면 PID 1이 남기는 journal 엔트리(`MESSAGE_ID=d9b373ed...`, "Failed with result")로 감지한다 (ADR 0011). `init.scope`는 이미 읽고 있으므로 권한, 마운트, SELinux 규칙을 추가하지 않는다. 출처가 PID 1이 아닌 엔트리는 알리지 않고 `possible spoofed unit failure log` 경고만 남긴다.
 
-알리지 않을 유닛은 설정의 `UnitFailureAlert` 문서에 이름 그대로(완전 일치, 템플릿 인스턴스는 각각) 적는다. 이 문서가 없으면 유닛 실패 알림 자체가 꺼진다.
+알리지 않을 유닛은 설정의 `UnitFailureAlert` 문서에 이름 그대로(완전 일치, 템플릿 인스턴스는 각각) 적는다. 인스턴스 없는 템플릿 이름(`getty@.service`)은 어떤 실패와도 일치하지 않으므로 설정 에러가 된다. 이 문서가 없으면 유닛 실패 알림 자체가 꺼진다.
 
 ```yaml
 apiVersion: elwatch/v1alpha1
@@ -192,7 +202,9 @@ spec:
     - getty@tty1.service
 ```
 
-같은 유닛의 실패는 마지막으로 알린 실패로부터 10분 안이면 알리지 않고 `unit failure suppressed`로 로그에만 남긴다 (ADR 0012). 이 기록은 메모리에만 있다.
+같은 유닛의 실패는 마지막으로 알린 실패로부터 10분 안이면 알리지 않고 `unit failure suppressed`로 로그에만 남긴다 (ADR 0016). 이 기록은 메모리에만 있고, 10분이 지난 기록은 다음 실패를 기록할 때 지운다.
+
+이름이 서로 다른 유닛(예: 템플릿 인스턴스)의 실패가 한꺼번에 몰리면 각각 알리고, 알림은 하나씩 보내므로 Discord rate limit에 걸리면 SSH 로그인 같은 다른 알림이 늦어진다. 전송이 1분 넘게 막히면 heartbeat `/fail`로 알 수 있다. 형식 확인이 필요한 유닛 실패 알림(`유닛 실패 알림: 형식 확인 필요`)은 10분 억제 없이 매번 보낸다.
 
 ### journal은 재레이블하지 않는다
 

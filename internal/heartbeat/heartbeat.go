@@ -31,17 +31,6 @@ func (e *StatusError) Error() string {
 // Option configures a Client.
 type Option func(*Client)
 
-// WithHTTPClient sets the HTTP client used for requests. The client should
-// have a Timeout; it must not disable TLS verification. Its CheckRedirect is
-// ignored: the Client never follows redirects. A nil client is ignored.
-func WithHTTPClient(c *http.Client) Option {
-	return func(cl *Client) {
-		if c != nil {
-			cl.httpClient = c
-		}
-	}
-}
-
 // withAllowHTTP permits plain http URLs so tests can use httptest servers.
 func withAllowHTTP() Option {
 	return func(cl *Client) { cl.allowHTTP = true }
@@ -57,13 +46,10 @@ type Client struct {
 // New returns a Client for pingURL, which must be an absolute https URL. The
 // returned error never contains the URL, because the URL is a secret.
 func New(pingURL string, opts ...Option) (*Client, error) {
-	c := &Client{httpClient: &http.Client{Timeout: defaultTimeout}}
+	c := &Client{httpClient: &http.Client{Timeout: defaultTimeout, CheckRedirect: noRedirect}}
 	for _, opt := range opts {
 		opt(c)
 	}
-	hc := *c.httpClient
-	hc.CheckRedirect = noRedirect
-	c.httpClient = &hc
 
 	u, err := url.Parse(pingURL)
 	if err != nil {

@@ -33,7 +33,7 @@ func TestValidHost(t *testing.T) {
 			t.Errorf("ValidHost(%q) = %q", h, got)
 		}
 	}
-	for _, h := range []string{"", "-web", "web*01", "web 01", "a\nb", strings.Repeat("a", 254)} {
+	for _, h := range []string{"", "-web", "web*01", "web 01", "a\nb", "web01\n@everyone", strings.Repeat("a", 254)} {
 		if got := ValidHost(h); got != "" {
 			t.Errorf("ValidHost(%q) = %q, want empty", h, got)
 		}

@@ -52,7 +52,7 @@ func sshMessage(ev sshlogin.Event) notify.Message {
 // rawSSHMessage reports a login whose message could not be parsed. The source
 // of e must already be verified.
 func rawSSHMessage(e journal.Entry) notify.Message {
-	host := sshlogin.ValidHost(e.Fields["_HOSTNAME"])
+	host := journal.ValidHost(e.Fields["_HOSTNAME"])
 	if host == "" {
 		host = unknownHost
 	}

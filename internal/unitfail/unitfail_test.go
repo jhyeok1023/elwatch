@@ -214,16 +214,28 @@ func TestNewParserCopiesConfig(t *testing.T) {
 }
 
 func TestCheckUnitName(t *testing.T) {
-	valid := []string{"a.service", "a-b_c.d:e.timer", "getty@tty1.service", "getty@.service", "-.slice", `a\x2db.mount`}
-	for _, n := range valid {
-		if err := CheckUnitName(n); err != nil {
-			t.Errorf("CheckUnitName(%q) = %v", n, err)
-		}
+	tests := []struct {
+		name string
+		ok   bool
+	}{
+		{"a.service", true},
+		{"a-b_c.d:e.timer", true},
+		{"getty@tty1.service", true},
+		{"-.slice", true},
+		{`a\x2db.mount`, true},
+		{"", false},
+		{".service", false},
+		{"@.service.x", false},
+		{"getty@.service", false},
+		{"@.service", false},
+		{"a@b@c.service", false},
+		{"a@@.service", false},
+		{"a b.service", false},
+		{"a.Service", false},
 	}
-	invalid := []string{"", ".service", "@.service.x", "a@b@c.service", "a b.service", "a.Service"}
-	for _, n := range invalid {
-		if err := CheckUnitName(n); err == nil {
-			t.Errorf("CheckUnitName(%q) succeeded", n)
+	for _, tt := range tests {
+		if err := CheckUnitName(tt.name); (err == nil) != tt.ok {
+			t.Errorf("CheckUnitName(%q) = %v, want ok=%v", tt.name, err, tt.ok)
 		}
 	}
 }

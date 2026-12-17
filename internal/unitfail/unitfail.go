@@ -119,6 +119,11 @@ func CheckUnitName(name string) error {
 	if base == "" || strings.Count(base, "@") > 1 {
 		return errors.New("unit name has an invalid prefix")
 	}
+	// A template name never appears in a failure entry, so ignoring one would
+	// silently match nothing.
+	if strings.HasSuffix(base, "@") {
+		return errors.New("unit name is a template without an instance")
+	}
 	return nil
 }
 
