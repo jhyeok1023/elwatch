@@ -59,7 +59,18 @@ apiVersion: elwatch/v1alpha1
 kind: UnitFailureAlert
 spec:
   ignore: []
+---
+apiVersion: elwatch/v1alpha1
+kind: ResticBackupAlert
+spec:
+  units:
+    - restic-backup.service
+  comms:
+    - restic
+  staleAfter: 26h
 ```
+
+`ResticCheckAlert`는 기본 유닛이 없어 위 예시에 넣지 않았습니다. `deploy/config/elwatch.yaml`에 주석으로 들어 있습니다.
 
 필요한 것만 남긴 최소 예시입니다. `spec`을 생략하거나 `{}`로 두면 기본값으로 켭니다.
 
@@ -120,12 +131,44 @@ spec:
 |---|---|---|
 | `ignore` | `[]` | 알리지 않을 유닛 이름입니다. 완전 일치이며 템플릿 인스턴스는 각각 적습니다. |
 
+### ResticBackupAlert
+
+| 필드 | 기본값 | 설명 |
+|---|---|---|
+| `units` | `[restic-backup.service]` | restic 백업을 실행하는 systemd 유닛입니다. |
+| `comms` | `[restic]` | restic 출력으로 인정할 프로세스 이름(`_COMM`)입니다. 같은 유닛의 다른 프로세스(`ExecStartPre`의 `systemctl` 등) 출력은 무시합니다. |
+| `staleAfter` | `26h` | 이 시간 동안 새 스냅샷이 없으면 백업 누락을 알립니다. Go duration 형식(`26h`, `50h30m`)이며 `1h` 이상이어야 합니다. |
+
+알림 종류입니다.
+
+- 백업이 끝날 때마다 스냅샷 ID, 파일·디렉터리 수, 추가 용량, 소요 시간을 알립니다.
+- 스냅샷 없이 끝나면 `restic 백업 실패`로 알리고, restic의 에러 출력을 함께 보냅니다. 출력이 없으면 `ExecStartPre` 등 restic 실행 전 단계에서 실패한 것으로 안내합니다.
+- 읽지 못한 파일이 있어 restic이 종료 코드 3으로 끝나거나, 스냅샷 저장 후 `ExecStartPost` 등이 실패하면 스냅샷 정보와 함께 경고로 알립니다. 스냅샷이 저장되었으므로 백업 누락 판단에서는 성공으로 셉니다.
+- `staleAfter` 동안 새 스냅샷이 없으면 `restic 백업 누락`을 한 번 알리고, 다음 백업은 `(누락 해소)`를 붙여 알립니다.
+
+restic 출력은 root(`_UID` 0)가 stdout/stderr로 남긴 것만 인정합니다. 유닛을 `User=`로 다른 사용자로 실행하면 출력이 무시되고 스냅샷을 확인할 수 없다는 경고가 갑니다.
+
+실행이 끝났는지는 systemd가 남기는 유닛 종료 메시지로 판단합니다. restic은 터미널이 아니면 백업 중에 진행 상황을 출력하지 않으므로, 실행 중인 백업은 끝날 때까지 journal cursor 저장을 미룹니다. 종료 메시지가 24시간 동안 오지 않으면 `종료 확인 안 됨`으로 알립니다.
+
+백업이 실패하면 `UnitFailureAlert`도 같은 유닛의 실패를 알립니다. 한 번만 받으려면 `UnitFailureAlert.spec.ignore`에 restic 유닛을 적습니다.
+
+마지막 스냅샷 기록은 `stateDir`의 `restic-backup` 파일에 저장합니다. 기록이 없으면 에이전트가 처음 시작한 시각부터 잽니다.
+
+### ResticCheckAlert
+
+| 필드 | 기본값 | 설명 |
+|---|---|---|
+| `units` | 없음 (필수) | `restic check`를 실행하는 systemd 유닛입니다. `ResticBackupAlert`의 `units`와 겹칠 수 없습니다. |
+| `comms` | `[restic]` | restic 출력으로 인정할 프로세스 이름(`_COMM`)입니다. |
+
+check 유닛이 실패하면 restic의 에러 출력과 함께 알립니다. 성공하면 알리지 않고 에이전트 로그에만 남깁니다.
+
 ## 기능 켜고 끄기
 
 - `DiscordNotifier`는 필수입니다. 없으면 에러입니다.
 - `Agent`는 기능이 아니므로 문서가 없으면 기본값을 씁니다.
-- `Heartbeat`, `SSHLoginAlert`, `SecurityUpdateAlert`, `UnitFailureAlert`는 문서가 있어야 켜집니다. 문서를 지우면 꺼집니다. 기능을 끄려고 `units`, `comms`, `exes`를 빈 리스트로 적으면 에러이므로 문서를 지워 주십시오.
-- 알림 kind(`SSHLoginAlert`, `SecurityUpdateAlert`, `UnitFailureAlert`)가 하나도 없으면 감시할 것이 없으므로 에러입니다.
+- `Heartbeat`, `SSHLoginAlert`, `SecurityUpdateAlert`, `UnitFailureAlert`, `ResticBackupAlert`, `ResticCheckAlert`는 문서가 있어야 켜집니다. 문서를 지우면 꺼집니다. 기능을 끄려고 `units`, `comms`, `exes`를 빈 리스트로 적으면 에러이므로 문서를 지워 주십시오.
+- 알림 kind(`SSHLoginAlert`, `SecurityUpdateAlert`, `UnitFailureAlert`, `ResticBackupAlert`, `ResticCheckAlert`)가 하나도 없으면 감시할 것이 없으므로 에러입니다.
 - `Heartbeat` 문서를 지우면 quadlet의 heartbeat `Secret=` 줄도 지울 수 있습니다.
 
 ## secret 파일
@@ -150,6 +193,7 @@ podman secret 이름을 바꾸면 `Secret=` 줄의 첫 값만 바꿉니다. `tar
 - `units`, `comms`, `exes`는 빈 리스트일 수 없고, 항목은 비어 있지 않아야 하며 제어 문자를 포함할 수 없습니다.
 - 경로(`journalDir`, `stateDir`, `exes` 항목)는 절대 경로이고 제어 문자를 포함할 수 없습니다.
 - `ignore` 항목은 올바른 systemd 유닛 이름이어야 합니다.
+- `staleAfter`는 `1h` 이상의 Go duration이어야 합니다.
 - 에러에는 필드 이름, 줄 번호, 허용되는 값이 나옵니다. 잘못 붙여 넣은 비밀 값이 로그에 남지 않도록 입력한 값과 키 이름은 나오지 않습니다.
 
 ## 명령

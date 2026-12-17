@@ -1,0 +1,379 @@
+package agent
+
+import (
+	"fmt"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jhyeok1023/elwatch/internal/journal"
+	"github.com/jhyeok1023/elwatch/internal/notify"
+	"github.com/jhyeok1023/elwatch/internal/restic"
+	"github.com/jhyeok1023/elwatch/internal/state"
+)
+
+const (
+	backupUnit = "restic-backup.service"
+	checkUnit  = "restic-check.service"
+	staleAfter = 26 * time.Hour
+)
+
+// resticBackupOutput is restic 0.20.0 backup output written to a pipe.
+var resticBackupOutput = []string{
+	"using parent snapshot 50dd7c39",
+	"",
+	"Files:           0 new,     0 changed,     4 unmodified",
+	"Dirs:            0 new,     1 changed,     7 unmodified",
+	"Added to the repository: 347 B (287 B stored)",
+	"",
+	"processed 4 files, 585.940 KiB in 0:00",
+	"snapshot 127a8d8b saved",
+}
+
+type fakeBackups struct {
+	mu    sync.Mutex
+	b     state.Backup
+	saves int
+}
+
+func (s *fakeBackups) LoadBackup() (state.Backup, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b, nil
+}
+
+func (s *fakeBackups) SaveBackup(b state.Backup) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.b = b
+	s.saves++
+	return nil
+}
+
+func (s *fakeBackups) Get() state.Backup {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b
+}
+
+func resticOutput(cursor, unit, msg string, at time.Time) journal.Entry {
+	return journal.Entry{
+		Cursor:   cursor,
+		Realtime: at,
+		Fields: map[string]string{
+			"MESSAGE":                msg,
+			"_UID":                   "0",
+			"_SYSTEMD_UNIT":          unit,
+			"_COMM":                  "restic",
+			"_TRANSPORT":             "stdout",
+			"_SYSTEMD_INVOCATION_ID": invID,
+			"_HOSTNAME":              "odyssey",
+		},
+	}
+}
+
+func resticEnd(cursor, unit, result string, at time.Time) journal.Entry {
+	e := failureEntry(cursor, unit, at)
+	if result == restic.ResultSuccess {
+		e = dnfFinished(cursor)
+		e.Realtime = at
+		e.Fields["UNIT"] = unit
+		e.Fields["MESSAGE"] = unit + ": Deactivated successfully."
+	} else {
+		e.Fields["UNIT_RESULT"] = result
+	}
+	return e
+}
+
+func resticRun(prefix, unit string, lines []string, result string, at time.Time) []journal.Entry {
+	var es []journal.Entry
+	for i, l := range lines {
+		es = append(es, resticOutput(fmt.Sprintf("%s%d", prefix, i), unit, l, at))
+	}
+	return append(es, resticEnd(prefix+"end", unit, result, at.Add(time.Minute)))
+}
+
+// resticMessages returns the restic alerts, leaving out the unit failure
+// alerts that UnitFailureAlert sends for the same failed runs.
+func (h *resticHarness) resticMessages() []notify.Message {
+	var out []notify.Message
+	for _, m := range h.notifier.Messages() {
+		if strings.HasPrefix(m.Title, "restic") {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+type resticHarness struct {
+	*harness
+	backups *fakeBackups
+}
+
+func newResticHarness(t *testing.T, entries []journal.Entry, initial state.Backup, opts ...Option) *resticHarness {
+	t.Helper()
+	backups, err := restic.NewCollector(restic.DefaultBackupConfig())
+	if err != nil {
+		t.Fatalf("NewCollector: %v", err)
+	}
+	checkCfg := restic.DefaultCheckConfig()
+	checkCfg.Units = []string{checkUnit}
+	checks, err := restic.NewCollector(checkCfg)
+	if err != nil {
+		t.Fatalf("NewCollector: %v", err)
+	}
+	store := &fakeBackups{b: initial}
+	opts = append([]Option{WithResticBackup(backups, store, staleAfter), WithResticCheck(checks)}, opts...)
+	return &resticHarness{harness: newHarness(t, entries, opts...), backups: store}
+}
+
+func TestResticBackupNotified(t *testing.T) {
+	at := time.Now().Add(-time.Hour)
+	entries := resticRun("b", backupUnit, resticBackupOutput, restic.ResultSuccess, at)
+	h := newResticHarness(t, entries, state.Backup{Since: at.Add(-24 * time.Hour)})
+	h.run(t, func() bool { return len(h.resticMessages()) == 1 && len(h.store.Saved()) > 0 })
+
+	want := notify.Message{
+		Title:    "restic 백업 완료",
+		Severity: notify.SeverityInfo,
+		Fields: []notify.Field{
+			{Name: "호스트", Value: "odyssey", Short: true},
+			{Name: "유닛", Value: backupUnit, Short: true, Literal: true},
+			{Name: "결과", Value: "success", Short: true, Literal: true},
+			{Name: "스냅샷", Value: "127a8d8b", Short: true, Literal: true},
+			{Name: "파일", Value: "신규 0 · 변경 0 · 유지 4", Short: true},
+			{Name: "디렉터리", Value: "신규 0 · 변경 1 · 유지 7", Short: true},
+			{Name: "추가", Value: "347 B (저장 287 B)", Short: true},
+			{Name: "처리", Value: "파일 4개, 585.940 KiB", Short: true},
+			{Name: "소요 시간", Value: "0:00", Short: true, Literal: true},
+		},
+		Time: at.Add(time.Minute),
+	}
+	if msgs := h.notifier.Messages(); !reflect.DeepEqual(msgs, []notify.Message{want}) {
+		t.Errorf("messages = %+v\nwant [%+v]", msgs, want)
+	}
+	wantBackup := state.Backup{Since: at.Add(time.Minute), Snapshot: "127a8d8b", Host: "odyssey"}
+	if got := h.backups.Get(); got != wantBackup {
+		t.Errorf("backup = %+v, want %+v", got, wantBackup)
+	}
+	if got := h.store.Saved(); !reflect.DeepEqual(got, []string{"bend"}) {
+		t.Errorf("saved = %v, want only the cursor after the run ended", got)
+	}
+}
+
+func TestResticBackupHeldUntilEnd(t *testing.T) {
+	at := time.Now()
+	entries := []journal.Entry{
+		resticOutput("b0", backupUnit, "using parent snapshot 50dd7c39", at),
+		sshEntry("s0", "Accepted publickey for alice from 192.0.2.1 port 50000 ssh2: ED25519 SHA256:abc"),
+	}
+	h := newResticHarness(t, entries, state.Backup{Since: at})
+	h.run(t, func() bool { return len(h.notifier.Messages()) == 1 })
+
+	if got := h.store.Saved(); len(got) != 0 {
+		t.Errorf("saved = %v while a backup runs, want none", got)
+	}
+}
+
+func TestResticBackupProblems(t *testing.T) {
+	tests := []struct {
+		name      string
+		lines     []string
+		result    string
+		wantTitle string
+		wantSev   notify.Severity
+		wantBody  string
+		recorded  bool
+	}{
+		{
+			name:      "fatal",
+			lines:     []string{"Fatal: wrong password or no key found"},
+			result:    "exit-code",
+			wantTitle: "restic 백업 실패",
+			wantSev:   notify.SeverityCritical,
+			wantBody:  "Fatal: wrong password or no key found",
+		},
+		{
+			name:      "no output",
+			result:    "exit-code",
+			wantTitle: "restic 백업 실패",
+			wantSev:   notify.SeverityCritical,
+			wantBody:  "restic 출력이 없습니다. restic이 실행되기 전(ExecStartPre 등)에 실패했을 수 있습니다.",
+		},
+		{
+			name:      "success without snapshot",
+			lines:     []string{"something new"},
+			result:    restic.ResultSuccess,
+			wantTitle: "restic 백업: 스냅샷 확인 안 됨",
+			wantSev:   notify.SeverityWarning,
+			wantBody:  "something new",
+		},
+		{
+			name:      "unreadable files",
+			lines:     append([]string{"error: open /srv/x: permission denied"}, append(resticBackupOutput, "Warning: at least one source file could not be read")...),
+			result:    "exit-code",
+			wantTitle: "restic 백업: 일부 파일 읽기 실패",
+			wantSev:   notify.SeverityWarning,
+			wantBody:  "error: open /srv/x: permission denied",
+			recorded:  true,
+		},
+		{
+			name:      "post command failed",
+			lines:     resticBackupOutput,
+			result:    "exit-code",
+			wantTitle: "restic 백업: 스냅샷 저장 후 유닛 실패",
+			wantSev:   notify.SeverityWarning,
+			recorded:  true,
+		},
+		{
+			name:      "credentials removed",
+			lines:     []string{"Fatal: unable to open repository at rest:https://user:hunter2@backup.example/repo"},
+			result:    "exit-code",
+			wantTitle: "restic 백업 실패",
+			wantSev:   notify.SeverityCritical,
+			wantBody:  "Fatal: unable to open repository at rest:https://***@backup.example/repo",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			at := time.Now()
+			start := state.Backup{Since: at.Add(-time.Hour)}
+			h := newResticHarness(t, resticRun("b", backupUnit, tt.lines, tt.result, at), start)
+			h.run(t, func() bool { return len(h.resticMessages()) == 1 })
+
+			m := h.resticMessages()[0]
+			if m.Title != tt.wantTitle || m.Severity != tt.wantSev || m.Body != tt.wantBody {
+				t.Errorf("message = %q %v %q, want %q %v %q", m.Title, m.Severity, m.Body, tt.wantTitle, tt.wantSev, tt.wantBody)
+			}
+			if got := fieldMap(m)["결과"]; got != tt.result {
+				t.Errorf("result field = %q, want %q", got, tt.result)
+			}
+			if recorded := h.backups.Get() != start; recorded != tt.recorded {
+				t.Errorf("backup recorded = %v, want %v", recorded, tt.recorded)
+			}
+		})
+	}
+}
+
+func TestResticCheck(t *testing.T) {
+	locked := []string{
+		"create exclusive lock for repository",
+		"unable to create lock in backend: repository is already locked by PID 6568 on vm by root (UID 0, GID 0)",
+	}
+	at := time.Now()
+	entries := append(
+		resticRun("ok", checkUnit, []string{"load indexes", "no errors were found"}, restic.ResultSuccess, at),
+		resticRun("bad", checkUnit, locked, "exit-code", at.Add(time.Hour))...,
+	)
+	// Both runs share invID, so the first must end before the second starts,
+	// which the entry order guarantees.
+	h := newResticHarness(t, entries, state.Backup{Since: at})
+	h.run(t, func() bool { return len(h.store.Saved()) > 0 && h.store.Saved()[len(h.store.Saved())-1] == "badend" })
+
+	msgs := h.resticMessages()
+	if len(msgs) != 1 {
+		t.Fatalf("messages = %+v, want only the failed check", msgs)
+	}
+	if m := msgs[0]; m.Title != "restic check 실패" || m.Severity != notify.SeverityCritical || m.Body != locked[1] || !m.Preformatted {
+		t.Errorf("message = %+v", m)
+	}
+	if !strings.Contains(h.logs.String(), "restic check passed") {
+		t.Errorf("logs lack the passed check:\n%s", h.logs.String())
+	}
+}
+
+func TestResticStaleNotifiedOnce(t *testing.T) {
+	since := time.Now().Add(-27 * time.Hour)
+	initial := state.Backup{Since: since, Snapshot: "50dd7c39", Host: "odyssey"}
+	h := newResticHarness(t, nil, initial, WithTickInterval(time.Millisecond))
+	h.run(t, func() bool { return h.backups.Get().Stale })
+
+	// Let a few more ticks pass to show that the alert is not repeated.
+	time.Sleep(20 * time.Millisecond)
+	msgs := h.notifier.Messages()
+	if len(msgs) != 1 {
+		t.Fatalf("messages = %+v, want one", msgs)
+	}
+	want := map[string]string{"호스트": "odyssey", "마지막 스냅샷": "50dd7c39", "경과": "27시간", "기준": "26시간"}
+	if m := msgs[0]; m.Title != "restic 백업 누락" || m.Severity != notify.SeverityCritical || !reflect.DeepEqual(fieldMap(m), want) {
+		t.Errorf("message = %+v, want fields %v", m, want)
+	}
+}
+
+func TestResticStaleNotYetDue(t *testing.T) {
+	initial := state.Backup{Since: time.Now().Add(-25 * time.Hour), Snapshot: "50dd7c39"}
+	h := newResticHarness(t, nil, initial, WithTickInterval(time.Millisecond))
+	h.run(t, func() bool {
+		time.Sleep(20 * time.Millisecond)
+		return true
+	})
+	if msgs := h.notifier.Messages(); len(msgs) != 0 {
+		t.Errorf("messages = %+v, want none", msgs)
+	}
+}
+
+func TestResticRecoveryAfterStale(t *testing.T) {
+	since := time.Now().Add(-30 * time.Hour)
+	initial := state.Backup{Since: since, Snapshot: "50dd7c39", Stale: true}
+	at := time.Now().Add(-time.Hour)
+	h := newResticHarness(t, resticRun("b", backupUnit, resticBackupOutput, restic.ResultSuccess, at), initial,
+		WithTickInterval(time.Millisecond))
+	h.run(t, func() bool { return len(h.resticMessages()) == 1 })
+
+	if m := h.resticMessages()[0]; m.Title != "restic 백업 완료 (누락 해소)" {
+		t.Errorf("title = %q, want recovery", m.Title)
+	}
+	if b := h.backups.Get(); b.Stale || b.Snapshot != "127a8d8b" {
+		t.Errorf("backup = %+v, want fresh record", b)
+	}
+}
+
+func TestResticOldBackupDoesNotRewind(t *testing.T) {
+	now := time.Now()
+	initial := state.Backup{Since: now.Add(-time.Hour), Snapshot: "aaaaaaaa"}
+	h := newResticHarness(t, resticRun("b", backupUnit, resticBackupOutput, restic.ResultSuccess, now.Add(-48*time.Hour)), initial)
+	h.run(t, func() bool { return len(h.resticMessages()) == 1 })
+
+	if got := h.backups.Get(); got != initial {
+		t.Errorf("backup = %+v, want unchanged %+v", got, initial)
+	}
+}
+
+func TestResticNoRecordStartsNow(t *testing.T) {
+	before := time.Now()
+	h := newResticHarness(t, nil, state.Backup{}, WithTickInterval(time.Millisecond))
+	h.run(t, func() bool { return !h.backups.Get().Since.IsZero() })
+
+	if b := h.backups.Get(); b.Since.Before(before) || b.Snapshot != "" || b.Stale {
+		t.Errorf("backup = %+v, want watch start at about now", b)
+	}
+	if msgs := h.notifier.Messages(); len(msgs) != 0 {
+		t.Errorf("messages = %+v, want none", msgs)
+	}
+}
+
+func TestResticFutureRecordReset(t *testing.T) {
+	initial := state.Backup{Since: time.Now().Add(48 * time.Hour), Snapshot: "50dd7c39"}
+	h := newResticHarness(t, nil, initial, WithTickInterval(time.Millisecond))
+	h.run(t, func() bool { return h.backups.Get() != initial })
+
+	if b := h.backups.Get(); b.Since.After(time.Now()) || b.Snapshot != "" {
+		t.Errorf("backup = %+v, want measured from now", b)
+	}
+}
+
+func TestResticSpoofedOutputLogged(t *testing.T) {
+	e := resticOutput("b0", backupUnit, "snapshot deadbeef saved", time.Now())
+	e.Fields["_UID"] = "1000"
+	h := newResticHarness(t, []journal.Entry{e}, state.Backup{Since: time.Now()})
+	h.run(t, func() bool { return len(h.store.Saved()) == 1 })
+
+	if !strings.Contains(h.logs.String(), "possible spoofed restic log") {
+		t.Errorf("logs lack the spoofing warning:\n%s", h.logs.String())
+	}
+	if msgs := h.notifier.Messages(); len(msgs) != 0 {
+		t.Errorf("messages = %+v, want none", msgs)
+	}
+}

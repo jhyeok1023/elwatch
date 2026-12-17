@@ -1,5 +1,5 @@
-// Package state persists the agent's journal read position and its last
-// security update notice across restarts.
+// Package state persists the agent's journal read position, its last
+// security update notice and its last restic backup across restarts.
 package state
 
 import (
@@ -14,7 +14,8 @@ const (
 	maxCursor  = 512
 )
 
-// ErrCorrupt reports that a stored or supplied cursor or notice is not valid.
+// ErrCorrupt reports that a stored or supplied cursor, notice or backup record
+// is not valid.
 // Callers may discard that state and start fresh.
 var ErrCorrupt = errors.New("state: invalid state")
 

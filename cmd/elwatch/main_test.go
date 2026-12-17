@@ -13,6 +13,7 @@ import (
 
 	"github.com/jhyeok1023/elwatch/internal/config"
 	"github.com/jhyeok1023/elwatch/internal/journal"
+	"github.com/jhyeok1023/elwatch/internal/restic"
 	"github.com/jhyeok1023/elwatch/internal/secupdate"
 	"github.com/jhyeok1023/elwatch/internal/sshlogin"
 	"github.com/jhyeok1023/elwatch/internal/unitfail"
@@ -75,6 +76,14 @@ func TestJournalUnits(t *testing.T) {
 		{"secupdate only", config.Config{SecUpdate: upd}, []string{"dnf.service", "init.scope", "shared.service"}},
 		{"unitfail only", config.Config{UnitFail: &unitfail.Config{}}, []string{"init.scope"}},
 		{"ssh and unitfail", config.Config{SSH: ssh, UnitFail: &unitfail.Config{}}, []string{"init.scope", "shared.service", "sshd.service"}},
+		{
+			"restic",
+			config.Config{
+				ResticBackup: &config.ResticBackup{Collector: restic.Config{Units: []string{"restic-backup.service"}}},
+				ResticCheck:  &restic.Config{Units: []string{"restic-check.service"}},
+			},
+			[]string{"init.scope", "restic-backup.service", "restic-check.service"},
+		},
 		{
 			"all",
 			config.Config{SSH: ssh, SecUpdate: upd, UnitFail: &unitfail.Config{}},
@@ -144,7 +153,7 @@ func TestValidateDirectory(t *testing.T) {
 
 func TestValidateExample(t *testing.T) {
 	code, stdout, stderr := cli("validate", "-f", "../../deploy/config/elwatch.yaml")
-	want := "enabled features: SSHLoginAlert, SecurityUpdateAlert, UnitFailureAlert, Heartbeat\nconfiguration is valid\n"
+	want := "enabled features: SSHLoginAlert, SecurityUpdateAlert, UnitFailureAlert, ResticBackupAlert, Heartbeat\nconfiguration is valid\n"
 	if code != 0 || stdout != want || stderr != "" {
 		t.Errorf("validate = %d, %q, %q; want 0, %q", code, stdout, stderr, want)
 	}

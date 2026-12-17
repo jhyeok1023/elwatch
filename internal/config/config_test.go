@@ -7,7 +7,9 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/jhyeok1023/elwatch/internal/restic"
 	"github.com/jhyeok1023/elwatch/internal/secupdate"
 	"github.com/jhyeok1023/elwatch/internal/sshlogin"
 	"github.com/jhyeok1023/elwatch/internal/unitfail"
@@ -19,6 +21,8 @@ const (
 	sshDoc      = hdr + "kind: SSHLoginAlert\n"
 	updateDoc   = hdr + "kind: SecurityUpdateAlert\n"
 	unitFailDoc = hdr + "kind: UnitFailureAlert\n"
+	backupDoc   = hdr + "kind: ResticBackupAlert\n"
+	checkDoc    = hdr + "kind: ResticCheckAlert\n"
 	sep         = "---\n"
 )
 
@@ -45,6 +49,9 @@ func TestLoadFeatures(t *testing.T) {
 	ssh := sshlogin.DefaultConfig()
 	upd := secupdate.DefaultConfig()
 	uf := unitfail.DefaultConfig()
+	backup := ResticBackup{Collector: restic.DefaultBackupConfig(), StaleAfter: 26 * time.Hour}
+	check := restic.DefaultCheckConfig()
+	check.Units = []string{"restic-check.service"}
 
 	tests := []struct {
 		name string
@@ -75,6 +82,25 @@ func TestLoadFeatures(t *testing.T) {
 			name: "unit failure only",
 			doc:  discordDoc + sep + unitFailDoc,
 			want: func(c Config) Config { c.UnitFail = &uf; return c },
+		},
+		{
+			name: "restic backup only, spec omitted",
+			doc:  discordDoc + sep + backupDoc,
+			want: func(c Config) Config { c.ResticBackup = &backup; return c },
+		},
+		{
+			name: "restic backup and check",
+			doc: discordDoc + sep + backupDoc + "spec:\n  units: [b.service]\n  comms: [r]\n  staleAfter: 50h30m\n" +
+				sep + checkDoc + "spec:\n  units: [restic-check.service]\n",
+			want: func(c Config) Config {
+				b := backup
+				b.Collector.Units = []string{"b.service"}
+				b.Collector.Comms = []string{"r"}
+				b.StaleAfter = 50*time.Hour + 30*time.Minute
+				c.ResticBackup = &b
+				c.ResticCheck = &check
+				return c
+			},
 		},
 		{
 			name: "heartbeat",
@@ -184,7 +210,7 @@ func TestLoadErrors(t *testing.T) {
 		{"duplicate kind", valid + sep + unitFailDoc, "line 7: UnitFailureAlert defined more than once"},
 		{"bad apiVersion", valid + sep + "apiVersion: v1\nkind: Agent\n", "line 7: unsupported apiVersion (want elwatch/v1alpha1)"},
 		{"missing apiVersion", valid + sep + "kind: Agent\n", "unsupported apiVersion"},
-		{"bad kind", valid + sep + hdr + "kind: Bogus\n", "line 7: unknown kind (want one of Agent, DiscordNotifier, Heartbeat, SSHLoginAlert, SecurityUpdateAlert, UnitFailureAlert)"},
+		{"bad kind", valid + sep + hdr + "kind: Bogus\n", "line 7: unknown kind (want one of Agent, DiscordNotifier, Heartbeat, ResticBackupAlert, ResticCheckAlert, SSHLoginAlert, SecurityUpdateAlert, UnitFailureAlert)"},
 		{"missing kind", valid + sep + hdr, "unknown kind"},
 		{"apiVersion is a mapping", valid + sep + "apiVersion: {a: b}\nkind: Agent\n", "line 7: value has the wrong type"},
 		{"unknown top-level key", valid + sep + hdr + "kind: Agent\nmetadata: {}\n", "Agent document at line 7: line 9: unknown field"},
@@ -212,6 +238,12 @@ func TestLoadErrors(t *testing.T) {
 		{"empty exes", discordDoc + sep + sshDoc + "spec:\n  exes: []\n", "spec.exes: must not be empty"},
 		{"unit without type", discordDoc + sep + unitFailDoc + "spec:\n  ignore: [nginx]\n", "spec.ignore[0]"},
 		{"unit with space", discordDoc + sep + unitFailDoc + "spec:\n  ignore: [a.service, b c.service]\n", "spec.ignore[1]"},
+		{"check without units", discordDoc + sep + checkDoc, "ResticCheckAlert document at line 4: spec.units: must not be empty"},
+		{"bad staleAfter", discordDoc + sep + backupDoc + "spec:\n  staleAfter: daily\n", "spec.staleAfter: want a duration of at least 1h0m0s"},
+		{"short staleAfter", discordDoc + sep + backupDoc + "spec:\n  staleAfter: 30m\n", "spec.staleAfter"},
+		{"staleAfter number", discordDoc + sep + backupDoc + "spec:\n  staleAfter: 26\n", "spec.staleAfter"},
+		{"empty restic comms", discordDoc + sep + backupDoc + "spec:\n  comms: []\n", "spec.comms: must not be empty"},
+		{"shared restic unit", discordDoc + sep + backupDoc + sep + checkDoc + "spec:\n  units: [restic-backup.service]\n", "ResticBackupAlert and ResticCheckAlert list the same unit"},
 		{"size cap", valid + "# " + strings.Repeat("x", maxConfigFileSize) + "\n", "exceeds"},
 	}
 	for _, tt := range tests {
@@ -287,7 +319,7 @@ func TestLoadExample(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if want := []string{"SSHLoginAlert", "SecurityUpdateAlert", "UnitFailureAlert", "Heartbeat"}; !reflect.DeepEqual(got.Enabled(), want) {
+	if want := []string{"SSHLoginAlert", "SecurityUpdateAlert", "UnitFailureAlert", "ResticBackupAlert", "Heartbeat"}; !reflect.DeepEqual(got.Enabled(), want) {
 		t.Errorf("Enabled = %v, want %v", got.Enabled(), want)
 	}
 }
