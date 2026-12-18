@@ -15,6 +15,8 @@ import (
 
 const unknownHost = "알 수 없음"
 
+const unknownKey = "확인 불가"
+
 // maxRawSSHRunes bounds the sshd message copied into an alert. It matches
 // sshd's own 1024-byte log buffer, so genuine messages are not cut and the
 // client address at their end stays visible.
@@ -36,17 +38,28 @@ func sshMessage(ev sshlogin.Event) notify.Message {
 	if ev.User == "root" {
 		sev = notify.SeverityWarning
 	}
+	fields := []notify.Field{
+		{Name: "호스트", Value: host, Short: true},
+		{Name: "사용자", Value: ev.User, Short: true},
+		{Name: "인증 방식", Value: ev.Method, Short: true, Literal: true},
+		{Name: "접속 주소", Value: netip.AddrPortFrom(ev.Addr, ev.Port).String(), Literal: true},
+	}
+	if ev.Method == "publickey" {
+		fields = append(fields, keyField(ev.KeyFingerprint))
+	}
 	return notify.Message{
 		Title:    "SSH 로그인",
 		Severity: sev,
-		Fields: []notify.Field{
-			{Name: "호스트", Value: host, Short: true},
-			{Name: "사용자", Value: ev.User, Short: true},
-			{Name: "인증 방식", Value: ev.Method, Short: true, Literal: true},
-			{Name: "접속 주소", Value: netip.AddrPortFrom(ev.Addr, ev.Port).String(), Literal: true},
-		},
-		Time: ev.Time,
+		Fields:   fields,
+		Time:     ev.Time,
 	}
+}
+
+func keyField(fp string) notify.Field {
+	if fp == "" {
+		return notify.Field{Name: "키 fingerprint", Value: unknownKey}
+	}
+	return notify.Field{Name: "키 fingerprint", Value: fp, Literal: true}
 }
 
 // rawSSHMessage reports a login whose message could not be parsed. The source

@@ -29,9 +29,19 @@ const acceptedPrefix = "Accepted "
 // acceptedRE is anchored at both ends and uses \S+ for every field so that
 // a crafted message cannot shift field boundaries.
 var acceptedRE = regexp.MustCompile(
-	`\AAccepted (\S+) for (\S+) from (\S+) port ([0-9]{1,5}) ssh2(?:: [^\n]*)?\z`)
+	`\AAccepted (\S+) for (\S+) from (\S+) port ([0-9]{1,5}) ssh2(?:: ([^\n]*))?\z`)
 
 var userRE = regexp.MustCompile(`\A[A-Za-z0-9._-]{1,31}\$?\z`)
+
+var fingerprintRE = regexp.MustCompile(`\ASHA256:[A-Za-z0-9+/]{43}\z`)
+
+var allowedKeyTypes = []string{
+	"RSA",
+	"ECDSA",
+	"ED25519",
+	"ECDSA-SK",
+	"ED25519-SK",
+}
 
 var allowedMethods = []string{
 	"publickey",
@@ -44,13 +54,17 @@ var allowedMethods = []string{
 // Event is a successful SSH login.
 //
 // Host is the journal's _HOSTNAME, or empty if it is not a plain hostname.
+// KeyFingerprint is the SHA256 fingerprint of the key used for a publickey
+// login, or empty if the method is not publickey or the key information did
+// not match the expected format.
 type Event struct {
-	User   string
-	Method string
-	Addr   netip.Addr
-	Port   uint16
-	Time   time.Time
-	Host   string
+	User           string
+	Method         string
+	Addr           netip.Addr
+	Port           uint16
+	Time           time.Time
+	Host           string
+	KeyFingerprint string
 }
 
 // Config selects which journal entries are trusted as sshd output.
@@ -108,7 +122,7 @@ func (p *Parser) Parse(e journal.Entry) (Event, bool, error) {
 	if m == nil {
 		return Event{}, false, fmt.Errorf("%w: unexpected format", ErrMalformed)
 	}
-	method, user, rawAddr, rawPort := m[1], m[2], m[3], m[4]
+	method, user, rawAddr, rawPort, info := m[1], m[2], m[3], m[4], m[5]
 
 	if !slices.Contains(allowedMethods, method) {
 		return Event{}, false, fmt.Errorf("%w: unknown method %q", ErrMalformed, method)
@@ -125,14 +139,42 @@ func (p *Parser) Parse(e journal.Entry) (Event, bool, error) {
 		return Event{}, false, fmt.Errorf("%w: invalid port %q", ErrMalformed, rawPort)
 	}
 
-	return Event{
+	ev := Event{
 		User:   user,
 		Method: method,
 		Addr:   addr,
 		Port:   uint16(port),
 		Time:   e.Realtime,
 		Host:   journal.ValidHost(e.Fields["_HOSTNAME"]),
-	}, true, nil
+	}
+	if method == "publickey" {
+		ev.KeyFingerprint = keyFingerprint(info)
+	}
+	return ev, true, nil
+}
+
+// keyFingerprint extracts the key's own fingerprint from the key information
+// sshd appends to a publickey login, or returns empty if it does not match
+// the expected format. Only the first two tokens are read because, for a
+// certificate, the text after them includes the certificate's key ID, which
+// is chosen at signing time and may contain spaces.
+func keyFingerprint(info string) string {
+	parts := strings.SplitN(info, " ", 3)
+	if len(parts) < 2 {
+		return ""
+	}
+	keyType, fp := parts[0], parts[1]
+	baseType, isCert := strings.CutSuffix(keyType, "-CERT")
+	if !slices.Contains(allowedKeyTypes, baseType) || !fingerprintRE.MatchString(fp) {
+		return ""
+	}
+	switch {
+	case isCert && (len(parts) < 3 || !strings.HasPrefix(parts[2], "ID ")):
+		return ""
+	case !isCert && len(parts) > 2:
+		return ""
+	}
+	return fp
 }
 
 func (p *Parser) checkSource(e journal.Entry) error {
