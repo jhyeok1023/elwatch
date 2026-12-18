@@ -20,8 +20,9 @@ restic 유닛의 출력을 0002의 journal 리더로 `_SYSTEMD_INVOCATION_ID` �
 ## Consequences
 
 - 에이전트에 restic 비밀번호, 저장소 접근, 추가 권한이 필요 없다.
-- restic 실행 전 단계(`ExecStartPre`)의 실패도 출력 없는 실패로 알릴 수 있다.
+- 알림은 restic 출력만으로 판단한다. 출력이 없는 실행(`ExecStartPre` 실패, 에이전트 시작 전에 시작된 실행)은 알리지 않고, `ExecStartPre`와 `ExecStartPost`의 실패는 `UnitFailureAlert`가 알린다.
+- journald는 서비스 출력과 PID 1 메시지를 다른 소켓으로 받아 순서가 바뀔 수 있다. 종료 메시지 뒤 10초를 기다렸다가 알리고, 이미 알린 실행의 늦은 줄은 버린다.
 - 텍스트 형식은 restic 0.20.0을 별도 환경에서 실행해 확인했다. 대상 호스트의 restic 버전과 journal 필드(`_COMM`, `_UID`, `_TRANSPORT`)는 확인하지 않았다. 모르는 줄은 버리지 않고 알림 본문에 보낸다.
 - 백업이 진행되는 동안 journal cursor 저장을 미루므로, 그사이 에이전트가 재시작하면 그 구간의 다른 알림이 중복될 수 있다.
-- 종료 메시지를 끝내 받지 못한 실행은 24시간 뒤 "종료 확인 안 됨"으로 알린다.
+- 시작 후 `maxRunTime`(기본 48시간)이 지나도 끝나지 않은 실행은 "아직 끝나지 않음"으로 한 번 알리고 cursor 저장을 막지 않는다. 그 뒤 끝나면 결과를 다시 알리며, 두 배가 지나면 버린다.
 - 후속: 대상 호스트에서 `journalctl -u restic-backup.service -o json`으로 필드와 출력 형식을 확인한다.

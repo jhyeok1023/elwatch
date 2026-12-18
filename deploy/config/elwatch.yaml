@@ -41,8 +41,8 @@ kind: UnitFailureAlert
 spec:
   ignore: []
 ---
-# Notifies every restic backup run, and a missing backup once no snapshot has
-# been saved for staleAfter.
+# Notifies every restic backup run, a run still going after maxRunTime, and a
+# missing backup once no snapshot has been saved for staleAfter.
 apiVersion: elwatch/v1alpha1
 kind: ResticBackupAlert
 spec:
@@ -51,6 +51,7 @@ spec:
   comms:
     - restic
   staleAfter: 26h
+  maxRunTime: 48h
 # ResticCheckAlert has no default unit. Uncomment it with the name of the
 # unit that runs restic check.
 # ---

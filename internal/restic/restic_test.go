@@ -100,14 +100,20 @@ func endEntry(id, result string, at time.Time) journal.Entry {
 	return journal.Entry{Realtime: at, Fields: f}
 }
 
+// newCollector returns a collector with the default configuration whose
+// clock stands still at t0.
 func newCollector(t *testing.T) *Collector {
 	t.Helper()
 	c, err := NewCollector(DefaultBackupConfig())
 	if err != nil {
 		t.Fatalf("NewCollector: %v", err)
 	}
+	c.now = func() time.Time { return t0 }
 	return c
 }
+
+// afterGrace is the first time at which a run that ended at t0 is reported.
+var afterGrace = t0.Add(DefaultBackupConfig().EndGrace)
 
 func addAll(t *testing.T, c *Collector, lines []string, result string) {
 	t.Helper()
@@ -123,7 +129,7 @@ func addAll(t *testing.T, c *Collector, lines []string, result string) {
 
 func readyOne(t *testing.T, c *Collector) Report {
 	t.Helper()
-	rs := c.Ready(t0)
+	rs := c.Ready(afterGrace)
 	if len(rs) != 1 {
 		t.Fatalf("Ready returned %d reports, want 1", len(rs))
 	}
@@ -220,34 +226,100 @@ func TestEndWithoutOutput(t *testing.T) {
 
 func TestRunHeldUntilEnd(t *testing.T) {
 	c := newCollector(t)
-	now := t0
-	c.now = func() time.Time { return now }
 	if _, err := c.Add(outputEntry(invID, "using parent snapshot 189a4eca")); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
 
-	// restic is silent while it backs up, so hours without output are normal.
-	if rs := c.Ready(now.Add(23 * time.Hour)); len(rs) != 0 {
-		t.Fatalf("Ready after 23h = %d reports, want 0", len(rs))
+	// restic is silent while it backs up, so a day without output is normal.
+	if rs := c.Ready(t0.Add(47 * time.Hour)); len(rs) != 0 {
+		t.Fatalf("Ready after 47h = %d reports, want 0", len(rs))
 	}
 	if c.Len() != 1 {
 		t.Errorf("Len = %d, want 1", c.Len())
 	}
+}
 
-	rs := c.Ready(now.Add(24*time.Hour + time.Second))
+func TestOverdueRunReportedTwice(t *testing.T) {
+	c := newCollector(t)
+	if _, err := c.Add(outputEntry(invID, "using parent snapshot 189a4eca")); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	overdue := t0.Add(48*time.Hour + time.Second)
+	rs := c.Ready(overdue)
 	if len(rs) != 1 || rs[0].Result != "" {
-		t.Fatalf("Ready after MaxIdle = %+v, want one report without result", rs)
+		t.Fatalf("Ready after MaxRunTime = %+v, want one unfinished report", rs)
+	}
+	if c.Len() != 0 {
+		t.Errorf("Len = %d after the overdue report, want 0 so the cursor moves on", c.Len())
+	}
+	if rs := c.Ready(overdue.Add(time.Hour)); len(rs) != 0 {
+		t.Errorf("Ready again = %+v, want the overdue run reported once", rs)
+	}
+
+	// The summary and the end arrive after the overdue report and complete the
+	// same run.
+	c.now = func() time.Time { return overdue.Add(2 * time.Hour) }
+	addAll(t, c, backupFirstRun[1:], ResultSuccess)
+	rs = c.Ready(overdue.Add(3 * time.Hour))
+	if len(rs) != 1 || rs[0].Result != ResultSuccess || rs[0].Summary.Snapshot != "50dd7c39" {
+		t.Fatalf("Ready after the end = %+v, want the finished run", rs)
+	}
+}
+
+func TestOverdueRunDropped(t *testing.T) {
+	c := newCollector(t)
+	if _, err := c.Add(outputEntry(invID, "x")); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	c.Ready(t0.Add(49 * time.Hour))
+	if rs := c.Ready(t0.Add(97 * time.Hour)); len(rs) != 0 {
+		t.Errorf("Ready = %+v, want the abandoned run dropped silently", rs)
+	}
+	if _, err := c.Add(endEntry(invID, ResultSuccess, t0)); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if c.Len() != 0 {
+		t.Errorf("Len = %d, want a late end of a dropped run ignored", c.Len())
+	}
+}
+
+func TestEndWaitsForLateOutput(t *testing.T) {
+	c := newCollector(t)
+	if _, err := c.Add(outputEntry(invID, "using parent snapshot 189a4eca")); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if _, err := c.Add(endEntry(invID, ResultSuccess, t0)); err != nil {
+		t.Fatalf("Add(end): %v", err)
+	}
+	if rs := c.Ready(afterGrace.Add(-time.Nanosecond)); len(rs) != 0 {
+		t.Fatalf("Ready within the grace = %+v, want none", rs)
+	}
+	if _, err := c.Add(outputEntry(invID, "snapshot 50dd7c39 saved")); err != nil {
+		t.Fatalf("Add(late): %v", err)
+	}
+	if r := readyOne(t, c); r.Summary.Snapshot != "50dd7c39" {
+		t.Errorf("snapshot = %q, want the line stored after the end", r.Summary.Snapshot)
+	}
+}
+
+func TestOutputAfterReportIgnored(t *testing.T) {
+	c := newCollector(t)
+	addAll(t, c, backupWrongPassword, "exit-code")
+	readyOne(t, c)
+
+	ok, err := c.Add(outputEntry(invID, "late"))
+	if ok || err != nil || c.Len() != 0 {
+		t.Errorf("Add after report = %v, %v, Len %d; want ignored", ok, err, c.Len())
 	}
 }
 
 func TestExtendIdle(t *testing.T) {
 	c := newCollector(t)
-	c.now = func() time.Time { return t0 }
 	if _, err := c.Add(outputEntry(invID, "x")); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
 	c.ExtendIdle(time.Hour)
-	if rs := c.Ready(t0.Add(24*time.Hour + time.Minute)); len(rs) != 0 {
+	if rs := c.Ready(t0.Add(48*time.Hour + time.Minute)); len(rs) != 0 {
 		t.Errorf("Ready = %d reports after ExtendIdle, want 0", len(rs))
 	}
 }
@@ -259,6 +331,7 @@ func TestIssuesCapped(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewCollector: %v", err)
 	}
+	c.now = func() time.Time { return t0 }
 	var lines []string
 	for i := range 5 {
 		lines = append(lines, fmt.Sprintf("error: open /f%d: permission denied", i))
@@ -370,7 +443,8 @@ func TestNewCollectorRejectsInvalidConfig(t *testing.T) {
 		{"no units", func(c *Config) { c.Units = nil }},
 		{"empty unit", func(c *Config) { c.Units = []string{""} }},
 		{"no comms", func(c *Config) { c.Comms = nil }},
-		{"zero idle", func(c *Config) { c.MaxIdle = 0 }},
+		{"zero run time", func(c *Config) { c.MaxRunTime = 0 }},
+		{"negative grace", func(c *Config) { c.EndGrace = -time.Second }},
 		{"zero issues", func(c *Config) { c.MaxIssues = 0 }},
 	}
 	for _, tt := range tests {

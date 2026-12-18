@@ -62,7 +62,8 @@ const (
 
 	// defaultStaleAfter allows a daily backup timer two hours of delay.
 	defaultStaleAfter = "26h"
-	minStaleAfter     = time.Hour
+	defaultMaxRunTime = "48h"
+	minResticDuration = time.Hour
 )
 
 // Config is the agent configuration.
@@ -140,6 +141,7 @@ type resticBackupAlertSpec struct {
 	Units      []string `yaml:"units"`
 	Comms      []string `yaml:"comms"`
 	StaleAfter string   `yaml:"staleAfter"`
+	MaxRunTime string   `yaml:"maxRunTime"`
 }
 
 type resticCheckAlertSpec struct {
@@ -421,7 +423,7 @@ func applyUnitFailureAlert(c *Config, dec *yaml.Decoder) error {
 
 func applyResticBackupAlert(c *Config, dec *yaml.Decoder) error {
 	cfg := restic.DefaultBackupConfig()
-	spec := resticBackupAlertSpec{Units: cfg.Units, Comms: cfg.Comms, StaleAfter: defaultStaleAfter}
+	spec := resticBackupAlertSpec{Units: cfg.Units, Comms: cfg.Comms, StaleAfter: defaultStaleAfter, MaxRunTime: defaultMaxRunTime}
 	if err := decodeSpec(dec, &spec); err != nil {
 		return err
 	}
@@ -431,13 +433,26 @@ func applyResticBackupAlert(c *Config, dec *yaml.Decoder) error {
 	if err := checkList("comms", spec.Comms, nil); err != nil {
 		return err
 	}
-	staleAfter, err := time.ParseDuration(spec.StaleAfter)
-	if err != nil || staleAfter < minStaleAfter {
-		return fmt.Errorf("spec.staleAfter: want a duration of at least %v, such as %s", minStaleAfter, defaultStaleAfter)
+	staleAfter, err := parseResticDuration("staleAfter", spec.StaleAfter, defaultStaleAfter)
+	if err != nil {
+		return err
+	}
+	if cfg.MaxRunTime, err = parseResticDuration("maxRunTime", spec.MaxRunTime, defaultMaxRunTime); err != nil {
+		return err
 	}
 	cfg.Units, cfg.Comms = spec.Units, spec.Comms
 	c.ResticBackup = &ResticBackup{Collector: cfg, StaleAfter: staleAfter}
 	return nil
+}
+
+// parseResticDuration parses the duration field. The error omits the value,
+// which is external input.
+func parseResticDuration(field, value, example string) (time.Duration, error) {
+	d, err := time.ParseDuration(value)
+	if err != nil || d < minResticDuration {
+		return 0, fmt.Errorf("spec.%s: want a duration of at least %v, such as %s", field, minResticDuration, example)
+	}
+	return d, nil
 }
 
 // applyResticCheckAlert has no default units, because no check unit name is

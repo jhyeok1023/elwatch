@@ -61,33 +61,58 @@ func (a *Agent) flushRestic(ctx context.Context) {
 	}
 }
 
-// sendBackupReport notifies r. A run that saved a snapshot counts as a backup
-// even if its unit then failed, because the snapshot can be restored.
+// sendBackupReport notifies r. Only what restic printed decides the alert: a
+// run that saved a snapshot counts as a backup even if its unit then failed,
+// because the snapshot can be restored. The unit's own failure, such as one of
+// an ExecStartPre or ExecStartPost command, is left to UnitFailureAlert.
 func (a *Agent) sendBackupReport(ctx context.Context, r restic.Report) {
-	if r.Summary.Snapshot == "" {
+	switch {
+	case !r.HasOutput:
+		a.logSilentRun(r)
+	case r.Result == "":
+		a.send(ctx, overdueMessage(r, "restic 백업: 아직 끝나지 않음"))
+	case r.Summary.Snapshot == "":
 		a.send(ctx, backupFailedMessage(r))
-		return
+	default:
+		recovered := a.lastBackup.Stale && !r.End.Before(a.lastBackup.Since)
+		a.send(ctx, backupMessage(r, recovered))
+		a.recordBackup(r)
 	}
-	recovered := a.lastBackup.Stale && !r.End.Before(a.lastBackup.Since)
-	a.send(ctx, backupMessage(r, recovered))
-	a.recordBackup(r)
 }
 
 func (a *Agent) sendCheckReport(ctx context.Context, r restic.Report) {
-	if r.Result == restic.ResultSuccess {
+	switch {
+	case !r.HasOutput:
+		a.logSilentRun(r)
+	case r.Result == "":
+		a.send(ctx, overdueMessage(r, "restic check: 아직 끝나지 않음"))
+	case r.Result == restic.ResultSuccess:
 		a.logger.Info("restic check passed", "unit", r.Unit, "invocation", r.InvocationID)
-		return
+	default:
+		a.send(ctx, resticProblemMessage(r, "restic check 실패", notify.SeverityCritical))
 	}
-	a.send(ctx, checkFailedMessage(r))
 }
 
-// recordBackup makes r the newest backup unless a newer one is on record, as
-// when old journal entries are read again after a restart.
+// logSilentRun records a run without restic output. It failed before restic
+// started or began before the agent was watching, and nothing it did can be
+// told from the journal.
+func (a *Agent) logSilentRun(r restic.Report) {
+	a.logger.Info("restic run without output", "unit", r.Unit, "result", r.Result, "invocation", r.InvocationID)
+}
+
+// recordBackup makes r the newest backup unless a newer snapshot is on record,
+// as when old journal entries are read again after a restart. A record without
+// a snapshot only holds when watching began, so any snapshot replaces it.
 func (a *Agent) recordBackup(r restic.Report) {
+	b := state.Backup{Since: r.End, Snapshot: r.Summary.Snapshot, Host: r.Host}
 	if r.End.Before(a.lastBackup.Since) {
-		return
+		if a.lastBackup.Snapshot != "" {
+			return
+		}
+		// The missing backup notified so far continues past this older one.
+		b.Stale = a.lastBackup.Stale
 	}
-	a.saveBackup(state.Backup{Since: r.End, Snapshot: r.Summary.Snapshot, Host: r.Host})
+	a.saveBackup(b)
 }
 
 // checkStale notifies a missing backup once per period without one. A record
@@ -101,7 +126,9 @@ func (a *Agent) checkStale(ctx context.Context) {
 	elapsed := now.Sub(a.lastBackup.Since)
 	if elapsed < 0 {
 		a.logger.Warn("last restic backup is in the future, measuring from now", "since", a.lastBackup.Since)
-		a.saveBackup(state.Backup{Since: now})
+		b := a.lastBackup
+		b.Since, b.Stale = now, false
+		a.saveBackup(b)
 		return
 	}
 	if elapsed <= a.staleAfter {
@@ -145,13 +172,8 @@ func (a *Agent) saveBackup(b state.Backup) {
 
 func backupMessage(r restic.Report, recovered bool) notify.Message {
 	title, sev := "restic 백업 완료", notify.SeverityInfo
-	switch {
-	case r.Summary.Incomplete:
+	if r.Summary.Incomplete {
 		title, sev = "restic 백업: 일부 파일 읽기 실패", notify.SeverityWarning
-	case r.Result == "":
-		title, sev = "restic 백업: 종료 확인 안 됨", notify.SeverityWarning
-	case r.Result != restic.ResultSuccess:
-		title, sev = "restic 백업: 스냅샷 저장 후 유닛 실패", notify.SeverityWarning
 	}
 	if recovered {
 		title += " (누락 해소)"
@@ -181,36 +203,30 @@ func backupMessage(r restic.Report, recovered bool) notify.Message {
 	}
 }
 
+// backupFailedMessage reports a run that saved no snapshot. One whose unit
+// succeeded means that restic's output was not recognized.
 func backupFailedMessage(r restic.Report) notify.Message {
-	title, sev := "restic 백업 실패", notify.SeverityCritical
-	switch r.Result {
-	case "":
-		title, sev = "restic 백업: 종료 확인 안 됨", notify.SeverityWarning
-	case restic.ResultSuccess:
-		title, sev = "restic 백업: 스냅샷 확인 안 됨", notify.SeverityWarning
+	if r.Result == restic.ResultSuccess {
+		return resticProblemMessage(r, "restic 백업: 스냅샷 확인 안 됨", notify.SeverityWarning)
 	}
-	return resticProblemMessage(r, title, sev)
+	return resticProblemMessage(r, "restic 백업 실패", notify.SeverityCritical)
 }
 
-func checkFailedMessage(r restic.Report) notify.Message {
-	title, sev := "restic check 실패", notify.SeverityCritical
-	if r.Result == "" {
-		title, sev = "restic check: 종료 확인 안 됨", notify.SeverityWarning
-	}
-	return resticProblemMessage(r, title, sev)
+// overdueMessage reports a run that exceeded its maximum run time. The run is
+// reported again when it ends.
+func overdueMessage(r restic.Report, title string) notify.Message {
+	m := resticProblemMessage(r, title, notify.SeverityWarning)
+	m.Body, m.Preformatted = "종료 메시지를 기다리고 있습니다. 끝나면 결과를 다시 알립니다.", false
+	return m
 }
 
 func resticProblemMessage(r restic.Report, title string, sev notify.Severity) notify.Message {
-	body, pre := issuesBody(r), len(r.Issues) > 0
-	if !r.HasOutput {
-		body, pre = "restic 출력이 없습니다. restic이 실행되기 전(ExecStartPre 등)에 실패했을 수 있습니다.", false
-	}
 	return notify.Message{
 		Title:        title,
 		Severity:     sev,
 		Fields:       resticFields(r),
-		Body:         body,
-		Preformatted: pre,
+		Body:         issuesBody(r),
+		Preformatted: len(r.Issues) > 0,
 		Time:         r.End,
 	}
 }
@@ -244,7 +260,7 @@ func resticFields(r restic.Report) []notify.Field {
 	}
 	result := r.Result
 	if result == "" {
-		result = "확인 안 됨"
+		result = "진행 중"
 	}
 	return []notify.Field{
 		{Name: "호스트", Value: host, Short: true},

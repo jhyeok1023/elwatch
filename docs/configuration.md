@@ -68,6 +68,7 @@ spec:
   comms:
     - restic
   staleAfter: 26h
+  maxRunTime: 48h
 ```
 
 `ResticCheckAlert`는 기본 유닛이 없어 위 예시에 넣지 않았습니다. `deploy/config/elwatch.yaml`에 주석으로 들어 있습니다.
@@ -138,21 +139,23 @@ spec:
 | `units` | `[restic-backup.service]` | restic 백업을 실행하는 systemd 유닛입니다. |
 | `comms` | `[restic]` | restic 출력으로 인정할 프로세스 이름(`_COMM`)입니다. 같은 유닛의 다른 프로세스(`ExecStartPre`의 `systemctl` 등) 출력은 무시합니다. |
 | `staleAfter` | `26h` | 이 시간 동안 새 스냅샷이 없으면 백업 누락을 알립니다. Go duration 형식(`26h`, `50h30m`)이며 `1h` 이상이어야 합니다. |
+| `maxRunTime` | `48h` | 실행이 시작된 뒤 이 시간이 지나도 끝나지 않으면 `아직 끝나지 않음`을 한 번 알립니다. 가장 오래 걸리는 백업보다 길게 잡습니다. 형식과 하한은 `staleAfter`와 같습니다. |
 
-알림 종류입니다.
+알림 종류입니다. restic이 출력한 내용만으로 판단합니다.
 
-- 백업이 끝날 때마다 스냅샷 ID, 파일·디렉터리 수, 추가 용량, 소요 시간을 알립니다.
-- 스냅샷 없이 끝나면 `restic 백업 실패`로 알리고, restic의 에러 출력을 함께 보냅니다. 출력이 없으면 `ExecStartPre` 등 restic 실행 전 단계에서 실패한 것으로 안내합니다.
-- 읽지 못한 파일이 있어 restic이 종료 코드 3으로 끝나거나, 스냅샷 저장 후 `ExecStartPost` 등이 실패하면 스냅샷 정보와 함께 경고로 알립니다. 스냅샷이 저장되었으므로 백업 누락 판단에서는 성공으로 셉니다.
+- 스냅샷이 저장되면 스냅샷 ID, 파일·디렉터리 수, 추가 용량, 소요 시간을 알립니다. 유닛이 실패로 끝났어도(예: `ExecStartPost` 실패) 스냅샷이 있으면 완료로 알리고, 유닛 결과는 `결과` 필드에 나옵니다.
+- 읽지 못한 파일이 있어 restic이 종료 코드 3으로 끝나면 스냅샷 정보와 읽지 못한 파일을 경고로 알립니다. 스냅샷이 저장되었으므로 백업 누락 판단에서는 성공으로 셉니다.
+- 스냅샷 없이 끝나면 `restic 백업 실패`로 알리고, restic의 에러 출력을 함께 보냅니다.
+- `maxRunTime`이 지나도 끝나지 않으면 `restic 백업: 아직 끝나지 않음`을 한 번 알립니다. 그 뒤에 끝나면 결과를 다시 알립니다.
 - `staleAfter` 동안 새 스냅샷이 없으면 `restic 백업 누락`을 한 번 알리고, 다음 백업은 `(누락 해소)`를 붙여 알립니다.
 
-restic 출력은 root(`_UID` 0)가 stdout/stderr로 남긴 것만 인정합니다. 유닛을 `User=`로 다른 사용자로 실행하면 출력이 무시되고 스냅샷을 확인할 수 없다는 경고가 갑니다.
+restic 출력이 없는 실행은 알리지 않고 에이전트 로그에만 남깁니다. `ExecStartPre`에서 실패해 restic이 실행되지 않았거나, 에이전트가 백업 도중에 시작된 경우입니다. `ExecStartPre`와 `ExecStartPost`의 실패는 `UnitFailureAlert`가 유닛 실패로 알리므로, restic 유닛을 `UnitFailureAlert.spec.ignore`에 넣지 마십시오. 넣으면 `ExecStartPre` 실패는 `staleAfter` 뒤의 누락 알림으로만 알게 됩니다.
 
-실행이 끝났는지는 systemd가 남기는 유닛 종료 메시지로 판단합니다. restic은 터미널이 아니면 백업 중에 진행 상황을 출력하지 않으므로, 실행 중인 백업은 끝날 때까지 journal cursor 저장을 미룹니다. 종료 메시지가 24시간 동안 오지 않으면 `종료 확인 안 됨`으로 알립니다.
+restic 출력은 root(`_UID` 0)가 stdout/stderr로 남긴 것만 인정합니다. 유닛을 `User=`로 다른 사용자로 실행하면 출력이 무시됩니다.
 
-백업이 실패하면 `UnitFailureAlert`도 같은 유닛의 실패를 알립니다. 한 번만 받으려면 `UnitFailureAlert.spec.ignore`에 restic 유닛을 적습니다.
+실행이 끝났는지는 systemd가 남기는 유닛 종료 메시지로 판단합니다. restic은 터미널이 아니면 백업 중에 진행 상황을 출력하지 않으므로, 실행 중인 백업은 끝나거나 `maxRunTime`이 지날 때까지 journal cursor 저장을 미룹니다. journald는 restic 출력과 종료 메시지를 따로 받아 순서가 바뀔 수 있으므로, 종료 메시지를 받은 뒤 10초 기다렸다가 알립니다.
 
-마지막 스냅샷 기록은 `stateDir`의 `restic-backup` 파일에 저장합니다. 기록이 없으면 에이전트가 처음 시작한 시각부터 잽니다.
+마지막 스냅샷 기록은 `stateDir`의 `restic-backup` 파일에 저장합니다. 기록이 없으면 에이전트가 처음 시작한 시각부터 잽니다. 그 뒤 다시 읽은 journal에서 이전 스냅샷이 나오면 그 스냅샷을 기록합니다.
 
 ### ResticCheckAlert
 
@@ -161,7 +164,7 @@ restic 출력은 root(`_UID` 0)가 stdout/stderr로 남긴 것만 인정합니�
 | `units` | 없음 (필수) | `restic check`를 실행하는 systemd 유닛입니다. `ResticBackupAlert`의 `units`와 겹칠 수 없습니다. |
 | `comms` | `[restic]` | restic 출력으로 인정할 프로세스 이름(`_COMM`)입니다. |
 
-check 유닛이 실패하면 restic의 에러 출력과 함께 알립니다. 성공하면 알리지 않고 에이전트 로그에만 남깁니다.
+check 유닛이 실패하면 restic의 에러 출력과 함께 알립니다. 성공하거나 restic 출력이 없으면 알리지 않고 에이전트 로그에만 남깁니다. 시작 후 48시간이 지나도 끝나지 않으면 `restic check: 아직 끝나지 않음`을 한 번 알립니다.
 
 ## 기능 켜고 끄기
 
@@ -193,7 +196,7 @@ podman secret 이름을 바꾸면 `Secret=` 줄의 첫 값만 바꿉니다. `tar
 - `units`, `comms`, `exes`는 빈 리스트일 수 없고, 항목은 비어 있지 않아야 하며 제어 문자를 포함할 수 없습니다.
 - 경로(`journalDir`, `stateDir`, `exes` 항목)는 절대 경로이고 제어 문자를 포함할 수 없습니다.
 - `ignore` 항목은 올바른 systemd 유닛 이름이어야 합니다.
-- `staleAfter`는 `1h` 이상의 Go duration이어야 합니다.
+- `staleAfter`와 `maxRunTime`은 `1h` 이상의 Go duration이어야 합니다.
 - 에러에는 필드 이름, 줄 번호, 허용되는 값이 나옵니다. 잘못 붙여 넣은 비밀 값이 로그에 남지 않도록 입력한 값과 키 이름은 나오지 않습니다.
 
 ## 명령

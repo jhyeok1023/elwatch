@@ -90,13 +90,14 @@ func TestLoadFeatures(t *testing.T) {
 		},
 		{
 			name: "restic backup and check",
-			doc: discordDoc + sep + backupDoc + "spec:\n  units: [b.service]\n  comms: [r]\n  staleAfter: 50h30m\n" +
+			doc: discordDoc + sep + backupDoc + "spec:\n  units: [b.service]\n  comms: [r]\n  staleAfter: 50h30m\n  maxRunTime: 72h\n" +
 				sep + checkDoc + "spec:\n  units: [restic-check.service]\n",
 			want: func(c Config) Config {
 				b := backup
 				b.Collector.Units = []string{"b.service"}
 				b.Collector.Comms = []string{"r"}
 				b.StaleAfter = 50*time.Hour + 30*time.Minute
+				b.Collector.MaxRunTime = 72 * time.Hour
 				c.ResticBackup = &b
 				c.ResticCheck = &check
 				return c
@@ -242,6 +243,7 @@ func TestLoadErrors(t *testing.T) {
 		{"bad staleAfter", discordDoc + sep + backupDoc + "spec:\n  staleAfter: daily\n", "spec.staleAfter: want a duration of at least 1h0m0s"},
 		{"short staleAfter", discordDoc + sep + backupDoc + "spec:\n  staleAfter: 30m\n", "spec.staleAfter"},
 		{"staleAfter number", discordDoc + sep + backupDoc + "spec:\n  staleAfter: 26\n", "spec.staleAfter"},
+		{"short maxRunTime", discordDoc + sep + backupDoc + "spec:\n  maxRunTime: 10m\n", "spec.maxRunTime: want a duration of at least 1h0m0s, such as 48h"},
 		{"empty restic comms", discordDoc + sep + backupDoc + "spec:\n  comms: []\n", "spec.comms: must not be empty"},
 		{"shared restic unit", discordDoc + sep + backupDoc + sep + checkDoc + "spec:\n  units: [restic-backup.service]\n", "ResticBackupAlert and ResticCheckAlert list the same unit"},
 		{"size cap", valid + "# " + strings.Repeat("x", maxConfigFileSize) + "\n", "exceeds"},

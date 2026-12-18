@@ -114,12 +114,17 @@ type resticHarness struct {
 
 func newResticHarness(t *testing.T, entries []journal.Entry, initial state.Backup, opts ...Option) *resticHarness {
 	t.Helper()
-	backups, err := restic.NewCollector(restic.DefaultBackupConfig())
+	// Without an end grace, finished runs are reported on the entry that ends
+	// them instead of on a later tick.
+	backupCfg := restic.DefaultBackupConfig()
+	backupCfg.EndGrace = 0
+	backups, err := restic.NewCollector(backupCfg)
 	if err != nil {
 		t.Fatalf("NewCollector: %v", err)
 	}
 	checkCfg := restic.DefaultCheckConfig()
 	checkCfg.Units = []string{checkUnit}
+	checkCfg.EndGrace = 0
 	checks, err := restic.NewCollector(checkCfg)
 	if err != nil {
 		t.Fatalf("NewCollector: %v", err)
@@ -196,13 +201,6 @@ func TestResticBackupProblems(t *testing.T) {
 			wantBody:  "Fatal: wrong password or no key found",
 		},
 		{
-			name:      "no output",
-			result:    "exit-code",
-			wantTitle: "restic 백업 실패",
-			wantSev:   notify.SeverityCritical,
-			wantBody:  "restic 출력이 없습니다. restic이 실행되기 전(ExecStartPre 등)에 실패했을 수 있습니다.",
-		},
-		{
 			name:      "success without snapshot",
 			lines:     []string{"something new"},
 			result:    restic.ResultSuccess,
@@ -223,8 +221,8 @@ func TestResticBackupProblems(t *testing.T) {
 			name:      "post command failed",
 			lines:     resticBackupOutput,
 			result:    "exit-code",
-			wantTitle: "restic 백업: 스냅샷 저장 후 유닛 실패",
-			wantSev:   notify.SeverityWarning,
+			wantTitle: "restic 백업 완료",
+			wantSev:   notify.SeverityInfo,
 			recorded:  true,
 		},
 		{
@@ -263,12 +261,15 @@ func TestResticCheck(t *testing.T) {
 		"unable to create lock in backend: repository is already locked by PID 6568 on vm by root (UID 0, GID 0)",
 	}
 	at := time.Now()
-	entries := append(
-		resticRun("ok", checkUnit, []string{"load indexes", "no errors were found"}, restic.ResultSuccess, at),
-		resticRun("bad", checkUnit, locked, "exit-code", at.Add(time.Hour))...,
-	)
-	// Both runs share invID, so the first must end before the second starts,
-	// which the entry order guarantees.
+	bad := resticRun("bad", checkUnit, locked, "exit-code", at.Add(time.Hour))
+	for _, e := range bad {
+		for _, f := range []string{"_SYSTEMD_INVOCATION_ID", "INVOCATION_ID"} {
+			if _, ok := e.Fields[f]; ok {
+				e.Fields[f] = "fedcba9876543210fedcba9876543210"
+			}
+		}
+	}
+	entries := append(resticRun("ok", checkUnit, []string{"load indexes", "no errors were found"}, restic.ResultSuccess, at), bad...)
 	h := newResticHarness(t, entries, state.Backup{Since: at})
 	h.run(t, func() bool { return len(h.store.Saved()) > 0 && h.store.Saved()[len(h.store.Saved())-1] == "badend" })
 
@@ -359,8 +360,67 @@ func TestResticFutureRecordReset(t *testing.T) {
 	h := newResticHarness(t, nil, initial, WithTickInterval(time.Millisecond))
 	h.run(t, func() bool { return h.backups.Get() != initial })
 
-	if b := h.backups.Get(); b.Since.After(time.Now()) || b.Snapshot != "" {
-		t.Errorf("backup = %+v, want measured from now", b)
+	if b := h.backups.Get(); b.Since.After(time.Now()) || b.Snapshot != "50dd7c39" {
+		t.Errorf("backup = %+v, want measured from now with the snapshot kept", b)
+	}
+}
+
+func TestResticRunWithoutOutputNotNotified(t *testing.T) {
+	// The agent started while a backup ran, or ExecStartPre failed: only the
+	// end is in the journal. UnitFailureAlert reports a failed unit.
+	for _, result := range []string{restic.ResultSuccess, "exit-code"} {
+		t.Run(result, func(t *testing.T) {
+			e := resticEnd("e", backupUnit, result, time.Now())
+			h := newResticHarness(t, []journal.Entry{e}, state.Backup{Since: time.Now()})
+			h.run(t, func() bool { return len(h.store.Saved()) == 1 })
+
+			if msgs := h.resticMessages(); len(msgs) != 0 {
+				t.Errorf("messages = %+v, want none", msgs)
+			}
+			if !strings.Contains(h.logs.String(), "restic run without output") {
+				t.Errorf("logs lack the silent run:\n%s", h.logs.String())
+			}
+		})
+	}
+}
+
+func TestResticOlderSnapshotReplacesWatchStart(t *testing.T) {
+	now := time.Now()
+	initial := state.Backup{Since: now.Add(-time.Hour), Stale: true}
+	at := now.Add(-48 * time.Hour)
+	h := newResticHarness(t, resticRun("b", backupUnit, resticBackupOutput, restic.ResultSuccess, at), initial)
+	h.run(t, func() bool { return len(h.resticMessages()) == 1 })
+
+	want := state.Backup{Since: at.Add(time.Minute), Snapshot: "127a8d8b", Host: "odyssey", Stale: true}
+	if got := h.backups.Get(); got != want {
+		t.Errorf("backup = %+v, want %+v", got, want)
+	}
+	if m := h.resticMessages()[0]; m.Title != "restic 백업 완료" {
+		t.Errorf("title = %q, want no recovery for an older backup", m.Title)
+	}
+}
+
+func TestResticOverdueBackup(t *testing.T) {
+	entries := []journal.Entry{resticOutput("b0", backupUnit, "using parent snapshot 50dd7c39", time.Now())}
+	h := newResticHarness(t, entries, state.Backup{Since: time.Now()}, WithTickInterval(time.Millisecond))
+	overdue := func() []notify.Message {
+		var out []notify.Message
+		for _, m := range h.resticMessages() {
+			if m.Title == "restic 백업: 아직 끝나지 않음" {
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+	h.run(t, func() bool {
+		h.setOffset(49 * time.Hour)
+		return len(overdue()) == 1 && len(h.store.Saved()) == 1
+	})
+
+	// The run no longer holds the cursor once it has been reported overdue.
+	m := overdue()[0]
+	if m.Title != "restic 백업: 아직 끝나지 않음" || m.Severity != notify.SeverityWarning || fieldMap(m)["결과"] != "진행 중" {
+		t.Errorf("message = %+v", m)
 	}
 }
 

@@ -26,6 +26,7 @@ const ResultSuccess = "success"
 
 const (
 	maxInvocations  = 16
+	maxReleased     = 32
 	invocationIDLen = 32
 	maxResultLen    = 32
 	outputTransport = "stdout"
@@ -55,11 +56,15 @@ type Config struct {
 	// other processes of the units, such as ExecStartPre commands, is ignored.
 	Comms []string
 
-	// MaxIdle is how long a run may go without a new entry before Ready
-	// reports it with an empty Result. It only covers runs whose end the
-	// journal never shows, so it must exceed the longest silent backup. It is
-	// measured on the collector's clock from when entries are received.
-	MaxIdle time.Duration
+	// MaxRunTime is how long after its first entry a run may go without an
+	// end before Ready reports it as unfinished. It is measured on the
+	// collector's clock from when entries are received.
+	MaxRunTime time.Duration
+
+	// EndGrace is how long Ready waits after a run's end before reporting it.
+	// journald receives service output and systemd's own messages on separate
+	// sockets, so restic's last lines can be stored after the end message.
+	EndGrace time.Duration
 
 	// MaxIssues is the maximum number of issue lines kept per invocation.
 	MaxIssues int
@@ -68,10 +73,11 @@ type Config struct {
 // DefaultBackupConfig returns the default configuration for backup units.
 func DefaultBackupConfig() Config {
 	return Config{
-		Units:     []string{"restic-backup.service"},
-		Comms:     []string{"restic"},
-		MaxIdle:   24 * time.Hour,
-		MaxIssues: 20,
+		Units:      []string{"restic-backup.service"},
+		Comms:      []string{"restic"},
+		MaxRunTime: 48 * time.Hour,
+		EndGrace:   10 * time.Second,
+		MaxIssues:  20,
 	}
 }
 
@@ -83,7 +89,7 @@ func DefaultCheckConfig() Config {
 	return cfg
 }
 
-// Report is the outcome of one service invocation.
+// Report is the state of one service invocation.
 //
 // Issues holds the output lines that are neither part of the backup summary
 // nor known progress messages, such as errors and warnings. They are
@@ -92,11 +98,13 @@ type Report struct {
 	InvocationID string
 	Unit         string
 	Host         string
-	// Result is ResultSuccess, a systemd UNIT_RESULT value, or empty if the
-	// run expired without a recorded end.
+	// Result is ResultSuccess or a systemd UNIT_RESULT value. It is empty
+	// for a run that exceeded MaxRunTime; such a run is reported again with
+	// its result if it ends while still buffered.
 	Result string
 	// HasOutput reports whether restic logged anything during the run. A run
-	// without output failed before restic started.
+	// first seen through its end, such as one that failed before restic
+	// started or began before the agent was watching, has none.
 	HasOutput     bool
 	Summary       Summary
 	Issues        []string
@@ -111,13 +119,20 @@ type Collector struct {
 	cfg   Config
 	units map[string]bool
 	runs  map[string]*run
-	now   func() time.Time
+	// released holds the IDs of recently reported runs, oldest first, so that
+	// output stored after the report does not start a new run.
+	released []string
+	now      func() time.Time
 }
 
 type run struct {
-	report   Report
-	lastSeen time.Time
-	finished bool
+	report Report
+	// firstSeen is when the first entry of the run was received.
+	firstSeen time.Time
+	// endSeen is when the end of the run was received, or zero.
+	endSeen time.Time
+	// overdue reports that the run was reported as unfinished.
+	overdue bool
 }
 
 // NewCollector returns a Collector for cfg, or an error if cfg is invalid.
@@ -128,8 +143,11 @@ func NewCollector(cfg Config) (*Collector, error) {
 	if len(cfg.Comms) == 0 {
 		return nil, errors.New("restic: no comms configured")
 	}
-	if cfg.MaxIdle <= 0 {
-		return nil, fmt.Errorf("restic: max idle must be positive, got %v", cfg.MaxIdle)
+	if cfg.MaxRunTime <= 0 {
+		return nil, fmt.Errorf("restic: max run time must be positive, got %v", cfg.MaxRunTime)
+	}
+	if cfg.EndGrace < 0 {
+		return nil, fmt.Errorf("restic: end grace must not be negative, got %v", cfg.EndGrace)
 	}
 	if cfg.MaxIssues <= 0 {
 		return nil, fmt.Errorf("restic: max issues must be positive, got %d", cfg.MaxIssues)
@@ -155,15 +173,15 @@ func NewCollector(cfg Config) (*Collector, error) {
 // was accepted into a report.
 //
 // Entries from units that are not configured, entries from other processes of
-// a configured unit, and entries without a MESSAGE are ignored with
-// (false, nil). An entry from a configured comm that was not written to stdout
-// by a root process, or lacks a well-formed invocation ID, yields an error
-// wrapping ErrUntrustedSource.
+// a configured unit, entries without a MESSAGE and entries of a run that was
+// already reported as ended are ignored with (false, nil). An entry from a
+// configured comm that was not written to stdout by a root process, or lacks
+// a well-formed invocation ID, yields an error wrapping ErrUntrustedSource.
 //
 // systemd's own message that a configured unit finished is not a report line:
-// Add returns (false, nil) and marks the run ready, creating an empty report
-// if no output was seen. An entry that would start a new invocation beyond the
-// concurrency cap yields ErrTooManyInvocations and is dropped.
+// Add returns (false, nil) and records the run's result, creating an empty
+// report if no output was seen. An entry that would start a new invocation
+// beyond the concurrency cap yields ErrTooManyInvocations and is dropped.
 func (c *Collector) Add(e journal.Entry) (bool, error) {
 	unit := e.Fields["_SYSTEMD_UNIT"]
 	if unit == ManagerScope {
@@ -183,7 +201,7 @@ func (c *Collector) Add(e journal.Entry) (bool, error) {
 		return false, fmt.Errorf("%w: unit %q has invalid invocation ID", ErrUntrustedSource, unit)
 	}
 	msg, ok := e.Fields["MESSAGE"]
-	if !ok {
+	if !ok || slices.Contains(c.released, id) {
 		return false, nil
 	}
 
@@ -191,7 +209,6 @@ func (c *Collector) Add(e journal.Entry) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	ru.lastSeen = c.now()
 	r := &ru.report
 	r.HasOutput = true
 	c.addLine(r, journal.Sanitize(msg))
@@ -206,13 +223,16 @@ func (c *Collector) lookup(id, unit string, e journal.Entry) (*run, error) {
 		if len(c.runs) >= maxInvocations {
 			return nil, fmt.Errorf("%w: limit %d", ErrTooManyInvocations, maxInvocations)
 		}
-		ru = &run{report: Report{
-			InvocationID: id,
-			Unit:         unit,
-			Host:         journal.ValidHost(e.Fields["_HOSTNAME"]),
-			Start:        e.Realtime,
-			End:          e.Realtime,
-		}}
+		ru = &run{
+			report: Report{
+				InvocationID: id,
+				Unit:         unit,
+				Host:         journal.ValidHost(e.Fields["_HOSTNAME"]),
+				Start:        e.Realtime,
+				End:          e.Realtime,
+			},
+			firstSeen: c.now(),
+		}
 		c.runs[id] = ru
 	case ru.report.Unit != unit:
 		return nil, fmt.Errorf("%w: invocation ID reused across units %q and %q", ErrUntrustedSource, ru.report.Unit, unit)
@@ -265,25 +285,38 @@ func (c *Collector) markFinished(e journal.Entry) error {
 	if !validInvocationID(id) {
 		return fmt.Errorf("%w: end of unit %q has an invalid invocation ID", ErrUntrustedSource, unit)
 	}
+	if slices.Contains(c.released, id) {
+		return nil
+	}
 	ru, err := c.lookup(id, unit, e)
 	if err != nil {
 		return err
 	}
-	ru.lastSeen = c.now()
-	ru.finished = true
+	ru.endSeen = c.now()
 	ru.report.Result = result
 	return nil
 }
 
-// Ready removes and returns the reports of runs that systemd reported as
-// finished, or whose last entry was received more than MaxIdle before now,
-// ordered by Start and then InvocationID.
+// Ready returns the reports that are due, ordered by Start and then
+// InvocationID: runs whose end was received at least EndGrace before now,
+// which are removed, and runs that exceeded MaxRunTime without an end, which
+// are reported once as unfinished and kept so that their end is still
+// reported. An unfinished run is dropped without a report once it exceeds
+// twice MaxRunTime.
 func (c *Collector) Ready(now time.Time) []Report {
 	var out []Report
 	for id, ru := range c.runs {
-		if ru.finished || now.Sub(ru.lastSeen) > c.cfg.MaxIdle {
+		switch {
+		case !ru.endSeen.IsZero():
+			if now.Sub(ru.endSeen) >= c.cfg.EndGrace {
+				out = append(out, ru.report)
+				c.release(id)
+			}
+		case now.Sub(ru.firstSeen) > 2*c.cfg.MaxRunTime:
+			c.release(id)
+		case !ru.overdue && now.Sub(ru.firstSeen) > c.cfg.MaxRunTime:
+			ru.overdue = true
 			out = append(out, ru.report)
-			delete(c.runs, id)
 		}
 	}
 	slices.SortFunc(out, func(a, b Report) int {
@@ -295,17 +328,38 @@ func (c *Collector) Ready(now time.Time) []Report {
 	return out
 }
 
-// ExtendIdle postpones the idle expiry of all buffered runs by d. Callers use
-// it to exclude time during which they could not pass entries to Add.
+// release forgets the run of id and remembers that it ended.
+func (c *Collector) release(id string) {
+	delete(c.runs, id)
+	if len(c.released) == maxReleased {
+		c.released = c.released[1:]
+	}
+	c.released = append(c.released, id)
+}
+
+// ExtendIdle postpones the expiry and the end grace of all buffered runs by
+// d. Callers use it to exclude time during which they could not pass entries
+// to Add.
 func (c *Collector) ExtendIdle(d time.Duration) {
 	for _, ru := range c.runs {
-		ru.lastSeen = ru.lastSeen.Add(d)
+		ru.firstSeen = ru.firstSeen.Add(d)
+		if !ru.endSeen.IsZero() {
+			ru.endSeen = ru.endSeen.Add(d)
+		}
 	}
 }
 
-// Len returns the number of invocations currently buffered.
+// Len returns the number of buffered runs whose report is still pending. A
+// run already reported as unfinished is not counted, so that it does not
+// hold back the caller's journal position indefinitely.
 func (c *Collector) Len() int {
-	return len(c.runs)
+	n := 0
+	for _, ru := range c.runs {
+		if !ru.overdue || !ru.endSeen.IsZero() {
+			n++
+		}
+	}
+	return n
 }
 
 // validInvocationID reports whether id is 32 lowercase hexadecimal characters,
