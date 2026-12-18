@@ -297,22 +297,35 @@ func documentRoot(n *yaml.Node) *yaml.Node {
 
 // yamlError replaces each message of a *yaml.TypeError with its line and a
 // fixed reason. The messages quote keys and values from the file, and a
-// misplaced secret must not reach the logs.
+// misplaced secret must not reach the logs. Other YAML errors can quote the
+// input as well, so only their line number is kept.
 func yamlError(err error) error {
 	var te *yaml.TypeError
 	if !errors.As(err, &te) {
-		return err
+		if line, ok := errorLine(err.Error()); ok {
+			return fmt.Errorf("line %d: invalid YAML", line)
+		}
+		return errors.New("invalid YAML")
 	}
 	msgs := make([]string, len(te.Errors))
 	for i, m := range te.Errors {
-		var line int
-		if _, err := fmt.Sscanf(m, "line %d:", &line); err != nil {
-			msgs[i] = typeErrorReason(m)
+		if line, ok := errorLine(m); ok {
+			msgs[i] = fmt.Sprintf("line %d: %s", line, typeErrorReason(m))
 			continue
 		}
-		msgs[i] = fmt.Sprintf("line %d: %s", line, typeErrorReason(m))
+		msgs[i] = typeErrorReason(m)
 	}
 	return errors.New(strings.Join(msgs, "; "))
+}
+
+// errorLine returns the line number of a yaml.v3 message that starts with
+// "line N:" or "yaml: line N:".
+func errorLine(msg string) (int, bool) {
+	var line int
+	if _, err := fmt.Sscanf(strings.TrimPrefix(msg, "yaml: "), "line %d:", &line); err != nil {
+		return 0, false
+	}
+	return line, true
 }
 
 func typeErrorReason(msg string) string {
@@ -380,7 +393,7 @@ func applySSHLoginAlert(c *Config, dec *yaml.Decoder) error {
 	if err := checkList("units", spec.Units, nil); err != nil {
 		return err
 	}
-	if err := checkList("comms", spec.Comms, nil); err != nil {
+	if err := checkList("comms", spec.Comms, checkComm); err != nil {
 		return err
 	}
 	if err := checkList("exes", spec.Exes, checkPath); err != nil {
@@ -399,7 +412,7 @@ func applySecurityUpdateAlert(c *Config, dec *yaml.Decoder) error {
 	if err := checkList("units", spec.Units, nil); err != nil {
 		return err
 	}
-	if err := checkList("comms", spec.Comms, nil); err != nil {
+	if err := checkList("comms", spec.Comms, checkComm); err != nil {
 		return err
 	}
 	cfg.Units, cfg.Comms = spec.Units, spec.Comms
@@ -430,7 +443,7 @@ func applyResticBackupAlert(c *Config, dec *yaml.Decoder) error {
 	if err := checkList("units", spec.Units, unitfail.CheckUnitName); err != nil {
 		return err
 	}
-	if err := checkList("comms", spec.Comms, nil); err != nil {
+	if err := checkList("comms", spec.Comms, checkComm); err != nil {
 		return err
 	}
 	staleAfter, err := parseResticDuration("staleAfter", spec.StaleAfter, defaultStaleAfter)
@@ -466,11 +479,22 @@ func applyResticCheckAlert(c *Config, dec *yaml.Decoder) error {
 	if err := checkList("units", spec.Units, unitfail.CheckUnitName); err != nil {
 		return err
 	}
-	if err := checkList("comms", spec.Comms, nil); err != nil {
+	if err := checkList("comms", spec.Comms, checkComm); err != nil {
 		return err
 	}
 	cfg.Units, cfg.Comms = spec.Units, spec.Comms
 	c.ResticCheck = &cfg
+	return nil
+}
+
+// maxCommLen is the longest _COMM value: the kernel truncates a process name
+// to TASK_COMM_LEN - 1 bytes, so a longer entry could never match.
+const maxCommLen = 15
+
+func checkComm(comm string) error {
+	if len(comm) > maxCommLen {
+		return fmt.Errorf("process name is longer than %d bytes", maxCommLen)
+	}
 	return nil
 }
 

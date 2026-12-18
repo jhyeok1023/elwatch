@@ -57,7 +57,7 @@ sudo systemctl enable --now dnf-automatic-notifyonly.timer
 
 릴리스 이미지는 `v*.*.*` 태그를 push하면 GitHub Actions(`release` 워크플로)가 테스트 후 빌드해 `ghcr.io/jhyeok1023/elwatch:<버전>`으로 올리고, 빌드 출처 증명(provenance attestation)을 함께 게시한다. 워크플로 실행 요약에 digest가 고정된 `Image=` 줄이 나온다.
 
-`deploy/quadlet/elwatch.container`의 `Image=` 줄을 그 값으로 바꾼다. 태그 대신 digest로 고정하므로 레지스트리의 태그가 바뀌어도 서버의 이미지는 바뀌지 않는다. 업그레이드할 때는 새 릴리스의 digest로 바꾸고 `daemon-reload` 후 재시작한다.
+`deploy/quadlet/elwatch.container`의 `Image=` 줄을 그 값으로 바꾼다. 태그 대신 digest로 고정하므로 레지스트리의 태그가 바뀌어도 서버의 이미지는 바뀌지 않는다. 같은 설정 형식 안의 업그레이드는 새 릴리스의 digest로 바꾸고 `daemon-reload` 후 재시작한다. 0.1.x에서 올릴 때는 이것만으로 되지 않으므로 [0.1.x에서 업그레이드](#01x에서-업그레이드)를 따른다.
 
 받기 전에 출처를 확인하려면(선택, `gh` CLI 필요):
 
@@ -274,3 +274,35 @@ sudo semodule -r elwatch
 ```
 
 `base_container`는 다른 udica 정책도 쓰는 공용 템플릿이므로, 다른 udica 정책이 없을 때만 함께 제거한다.
+
+## 0.1.x에서 업그레이드
+
+0.2.0부터 환경변수 대신 `/etc/elwatch/elwatch.yaml`을 읽고, quadlet의 secret target이 바뀌었다. `Image=`의 digest만 바꾸면 에이전트가 설정 파일이 없어 시작하지 않는다. 아래 순서를 따른다.
+
+1. 설정 파일을 만든다. `deploy/config/elwatch.yaml`을 설치하고 `/etc/elwatch`에 SELinux 라벨을 영구 적용한다 (5.1, ADR 0014). `:Z`, `chcon`, `setenforce 0`은 쓰지 않는다. 0.1.x에서 환경변수로 바꾼 값(`ELWATCH_SSH_UNITS` 등)이 있으면 설정 파일에 옮긴다 (configuration.md의 "환경변수에서 옮기기").
+
+   ```sh
+   sudo mkdir -p /etc/elwatch
+   sudo chmod 0755 /etc/elwatch
+   sudo install -o root -g root -m 0644 deploy/config/elwatch.yaml /etc/elwatch/elwatch.yaml
+   sudo semanage fcontext -a -t container_file_t '/etc/elwatch(/.*)?'
+   sudo restorecon -Rv /etc/elwatch
+   ls -Zd /etc/elwatch
+   ```
+
+2. 새 이미지로 설정을 검증한다 (5.1의 `validate` 명령, `<digest>`는 새 릴리스 값).
+3. quadlet을 다시 설치한다. discord secret의 target이 `/run/elwatch/discord-webhook`에서 `/run/elwatch/secrets/discord-webhook`으로 바뀌었고, `Environment=` 줄은 없어졌다. SELinux 정책(8.1)이 바뀌었으면 함께 다시 적용한다.
+
+   ```sh
+   sudo install -m 0644 deploy/quadlet/elwatch.container deploy/quadlet/elwatch-state.volume /etc/containers/systemd/
+   ```
+
+4. heartbeat를 정한다. 쓰려면 4장의 방법으로 podman secret `elwatch-heartbeat-url`을 만든다. 쓰지 않으려면 설정 파일의 `Heartbeat` 문서와 quadlet의 `elwatch-heartbeat-url` `Secret=` 줄을 지운다. 둘 중 하나를 하지 않으면 에이전트가 시작하지 않는다.
+5. `Image=`를 새 digest로 바꾸고 `daemon-reload` 후 재시작한다.
+
+   ```sh
+   sudo systemctl daemon-reload
+   sudo systemctl restart elwatch.service
+   ```
+
+시작한 뒤 `sudo ausearch -m AVC,USER_AVC -ts recent`로 거부가 없는지 확인한다.

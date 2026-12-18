@@ -235,6 +235,8 @@ func TestLoadErrors(t *testing.T) {
 		{"empty item", discordDoc + sep + updateDoc + "spec:\n  comms: [a, \"\"]\n", "spec.comms[1]: empty item"},
 		{"empty units", discordDoc + sep + sshDoc + "spec:\n  units: []\n", "spec.units: must not be empty"},
 		{"null units", discordDoc + sep + sshDoc + "spec:\n  units: ~\n", "spec.units: must not be empty"},
+		{"long comm", discordDoc + sep + updateDoc + "spec:\n  comms: [abcdefghijklmnop]\n", "spec.comms[0]: process name is longer than 15 bytes"},
+		{"long restic comm", discordDoc + sep + backupDoc + "spec:\n  comms: [abcdefghijklmnop]\n", "spec.comms[0]: process name is longer than 15 bytes"},
 		{"empty comms", discordDoc + sep + updateDoc + "spec:\n  comms: []\n", "spec.comms: must not be empty"},
 		{"empty exes", discordDoc + sep + sshDoc + "spec:\n  exes: []\n", "spec.exes: must not be empty"},
 		{"unit without type", discordDoc + sep + unitFailDoc + "spec:\n  ignore: [nginx]\n", "spec.ignore[0]"},
@@ -278,19 +280,21 @@ func TestLoadErrorNamesFile(t *testing.T) {
 func TestLoadErrorHidesValue(t *testing.T) {
 	const url = "https://discord.com/api/webhooks/1/secret-token"
 	tests := map[string]string{
-		"journalDir":  hdr + "kind: Agent\nspec:\n  journalDir: " + url + "\n",
-		"stateDir":    hdr + "kind: Agent\nspec:\n  stateDir: " + url + "\n",
-		"logLevel":    hdr + "kind: Agent\nspec:\n  logLevel: " + url + "\n",
-		"exes":        sshDoc + "spec:\n  exes: [" + url + "]\n",
-		"ignore":      unitFailDoc + "spec:\n  ignore: [" + url + "]\n",
-		"control":     updateDoc + "spec:\n  units: [\"" + url + "\\n\"]\n",
-		"apiVersion":  "apiVersion: " + url + "\nkind: Agent\n",
-		"kind":        hdr + "kind: " + url + "\n",
-		"top key":     hdr + "kind: Agent\n" + url + ": x\n",
-		"spec key":    hdr + "kind: DiscordNotifier\nspec:\n  " + url + ": x\n",
-		"dup key":     hdr + "kind: Agent\nspec:\n  " + url + ": x\n  " + url + ": y\n",
-		"wrong type":  sshDoc + "spec:\n  units: secret-token\n",
-		"kind is map": hdr + "kind: {secret-token: 1}\n",
+		"journalDir":     hdr + "kind: Agent\nspec:\n  journalDir: " + url + "\n",
+		"stateDir":       hdr + "kind: Agent\nspec:\n  stateDir: " + url + "\n",
+		"logLevel":       hdr + "kind: Agent\nspec:\n  logLevel: " + url + "\n",
+		"exes":           sshDoc + "spec:\n  exes: [" + url + "]\n",
+		"ignore":         unitFailDoc + "spec:\n  ignore: [" + url + "]\n",
+		"control":        updateDoc + "spec:\n  units: [\"" + url + "\\n\"]\n",
+		"apiVersion":     "apiVersion: " + url + "\nkind: Agent\n",
+		"kind":           hdr + "kind: " + url + "\n",
+		"top key":        hdr + "kind: Agent\n" + url + ": x\n",
+		"spec key":       hdr + "kind: DiscordNotifier\nspec:\n  " + url + ": x\n",
+		"dup key":        hdr + "kind: Agent\nspec:\n  " + url + ": x\n  " + url + ": y\n",
+		"wrong type":     sshDoc + "spec:\n  units: secret-token\n",
+		"kind is map":    hdr + "kind: {secret-token: 1}\n",
+		"bad int tag":    hdr + "kind: Agent\nspec:\n  logLevel: !!int secrettok\n",
+		"unknown anchor": hdr + "kind: Agent\nspec:\n  logLevel: *secrettok\n",
 	}
 	for name, doc := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -298,7 +302,8 @@ func TestLoadErrorHidesValue(t *testing.T) {
 			if err == nil {
 				t.Fatal("Load succeeded, want error")
 			}
-			if !strings.Contains(err.Error(), "line ") {
+			// yaml.v3 gives no line for an unknown anchor.
+			if !strings.Contains(err.Error(), "line ") && name != "unknown anchor" {
 				t.Errorf("error %q does not name the line", err)
 			}
 			if strings.Contains(err.Error(), "secret") {

@@ -32,7 +32,7 @@ const (
 	maxResultLen    = 32
 	outputTransport = "stdout"
 	managerComm     = "systemd"
-	fatalPrefix     = "Fatal: "
+	maxTailIssues   = 5
 
 	// successMessageID is systemd's catalog ID for "Deactivated successfully",
 	// and failureMessageID the one for "Failed with result".
@@ -97,7 +97,10 @@ func DefaultCheckConfig() Config {
 //
 // Issues holds the output lines that are neither part of the backup summary
 // nor known progress messages, such as errors and warnings. They are
-// sanitized: control characters other than tab are replaced.
+// sanitized: control characters other than tab are replaced. When there are
+// more than MaxIssues, Issues holds the first ones and TailIssues the last
+// few, so that restic's final error survives; OmittedIssues counts the lines
+// between them.
 type Report struct {
 	InvocationID string
 	Unit         string
@@ -117,6 +120,7 @@ type Report struct {
 	Summary       Summary
 	Issues        []string
 	OmittedIssues int
+	TailIssues    []string
 	Start, End    time.Time
 }
 
@@ -145,6 +149,11 @@ type run struct {
 	endSeen time.Time
 	// overdue reports that the run was reported as unfinished.
 	overdue bool
+	// revived reports that output arrived after the overdue report.
+	revived bool
+	// snapshotPID is the _PID of the process that printed the snapshot line
+	// of the report, or empty if there is none.
+	snapshotPID string
 }
 
 // NewCollector returns a Collector for cfg, or an error if cfg is invalid.
@@ -226,7 +235,10 @@ func (c *Collector) Add(e journal.Entry) (bool, error) {
 	}
 	r := &ru.report
 	r.HasOutput = true
-	c.addLine(r, journal.Sanitize(msg))
+	if ru.overdue {
+		ru.revived = true
+	}
+	c.addLine(ru, e.Fields["_PID"], journal.Sanitize(msg))
 	return true, nil
 }
 
@@ -281,21 +293,38 @@ func (c *Collector) lookup(id, unit string, e journal.Entry) (*run, error) {
 	return ru, nil
 }
 
-func (c *Collector) addLine(r *Report, line string) {
-	// restic exits after a fatal error, so a snapshot line before one was not
-	// restic's own report. It can be text that restic quoted, such as a file
-	// name with a newline in an error message.
-	if strings.HasPrefix(line, fatalPrefix) {
+// addLine records line, printed by the process pid, in the report of ru.
+//
+// restic prints nothing after the snapshot line except the incomplete
+// warning, and exits. Any other later line from the same process means that
+// the snapshot line was not restic's own report: it can be text that restic
+// quoted, such as a file name with a newline in an error message. Lines from
+// other processes of the unit cannot say anything about it.
+func (c *Collector) addLine(ru *run, pid, line string) {
+	r := &ru.report
+	if r.Summary.Snapshot != "" && pid == ru.snapshotPID && line != incompleteLine && !isProgress(line) {
 		r.Summary.Snapshot = ""
 	}
-	if r.Summary.parseLine(line) || isProgress(line) {
+	if r.Summary.parseLine(line) {
+		if snapshotRE.MatchString(line) {
+			ru.snapshotPID = pid
+		}
 		return
 	}
-	if len(r.Issues) >= c.cfg.MaxIssues {
+	if isProgress(line) {
+		return
+	}
+	switch {
+	case len(r.Issues) < c.cfg.MaxIssues:
+		r.Issues = append(r.Issues, line)
+	case len(r.TailIssues) < maxTailIssues:
+		r.TailIssues = append(r.TailIssues, line)
+	default:
+		// The report may have been copied out already, so its slice is not
+		// shifted in place.
+		r.TailIssues = append(slices.Clone(r.TailIssues[1:]), line)
 		r.OmittedIssues++
-		return
 	}
-	r.Issues = append(r.Issues, line)
 }
 
 // markFinished handles an entry from the service manager and records the
@@ -398,11 +427,12 @@ func (c *Collector) ExtendIdle(d time.Duration) {
 
 // Len returns the number of buffered runs whose report is still pending. A
 // run already reported as unfinished is not counted, so that it does not
-// hold back the caller's journal position indefinitely.
+// hold back the caller's journal position indefinitely, unless it received
+// output after that report: its summary may still be in flight.
 func (c *Collector) Len() int {
 	n := 0
 	for _, ru := range c.runs {
-		if !ru.overdue || !ru.endSeen.IsZero() {
+		if !ru.overdue || ru.revived || !ru.endSeen.IsZero() {
 			n++
 		}
 	}

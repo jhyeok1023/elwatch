@@ -28,6 +28,10 @@ const (
 	// matches the period of the check and stays well under the service's
 	// limit of five requests per minute.
 	heartbeatInterval = time.Minute
+	// droppedFailureAfter is how many notifications in a row may be dropped
+	// before a failure is signalled. A single rejected message is no sign
+	// that the channel is broken.
+	droppedFailureAfter = 3
 	// stalledAfter is how long delivery of one notification must keep failing
 	// before a failure is signalled, so that a brief outage does not cause a
 	// down and up alert pair.
@@ -48,6 +52,9 @@ type Source interface {
 	// Next blocks until the next entry is available. It returns an error
 	// wrapping ctx.Err() when ctx is done.
 	Next(ctx context.Context) (journal.Entry, error)
+	// CaughtUp returns a channel that is closed the first time Next has no
+	// entry left to return and is about to wait for new ones.
+	CaughtUp() <-chan struct{}
 }
 
 // CursorStore persists the journal position from which reading resumes after
@@ -126,14 +133,19 @@ type Agent struct {
 	// lastBackup is the newest restic backup, or when watching began.
 	lastBackup state.Backup
 
-	// lastHandled is when the agent last finished handling an entry, and
-	// lastRealtime that entry's journal time.
-	lastHandled  time.Time
-	lastRealtime time.Time
+	// unresumed is set when reading did not resume from a saved cursor.
+	unresumed bool
+
+	// caughtUp is set once the source has reached the end of the journal.
+	caughtUp bool
 
 	// lastHeartbeat is the time of the last heartbeat attempt, whether it
 	// succeeded or not.
 	lastHeartbeat time.Time
+
+	// dropped counts the notifications given up in a row, since the last
+	// delivered one.
+	dropped int
 
 	// unsaved is the cursor of the latest processed entry that has not been
 	// saved yet.
@@ -202,10 +214,13 @@ func (a *Agent) Run(ctx context.Context) error {
 	// and being restarted does not look healthy.
 	a.lastHeartbeat = a.now()
 
+	caughtUp := a.source.CaughtUp()
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-caughtUp:
+			a.caughtUp, caughtUp = true, nil
 		case r := <-results:
 			if r.err != nil {
 				if ctx.Err() != nil {
@@ -240,7 +255,6 @@ func (a *Agent) read(ctx context.Context, out chan<- nextResult) {
 }
 
 func (a *Agent) handle(ctx context.Context, e journal.Entry) {
-	defer func() { a.lastHandled, a.lastRealtime = a.now(), e.Realtime }()
 	a.handleSSH(ctx, e)
 	a.handleUnitFailure(ctx, e)
 	a.addUpdate(e)

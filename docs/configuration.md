@@ -145,10 +145,10 @@ spec:
 
 - 스냅샷이 저장되면 스냅샷 ID, 파일·디렉터리 수, 추가 용량, 소요 시간을 알립니다. 유닛이 실패로 끝났어도(예: `ExecStartPost` 실패) 스냅샷이 있으면 완료로 알리고, 유닛 결과는 `결과` 필드에 나옵니다.
 - 읽지 못한 파일이 있어 restic이 종료 코드 3으로 끝나면 스냅샷 정보와 읽지 못한 파일을 경고로 알립니다. 스냅샷이 저장되었으므로 백업 누락 판단에서는 성공으로 셉니다.
-- 스냅샷 없이 끝나면 `restic 백업 실패`로 알리고, restic의 에러 출력을 함께 보냅니다. 스냅샷 줄 뒤에 `Fatal:` 줄이 오면 그 스냅샷은 인정하지 않습니다. restic은 치명적인 에러 뒤에 끝나므로, 그 앞의 스냅샷 줄은 restic이 에러 메시지에 옮긴 파일 이름 같은 텍스트일 수 있기 때문입니다.
+- 스냅샷 없이 끝나면 `restic 백업 실패`로 알리고, restic의 에러 출력을 함께 보냅니다. 스냅샷 줄을 출력한 프로세스(journal `_PID`)가 그 뒤에 읽지 못한 파일 경고와 빈 줄 외의 줄을 또 출력하면 그 스냅샷은 인정하지 않습니다. restic은 스냅샷 줄 뒤에 그 경고 외에는 출력하지 않으므로, 뒤에 줄이 이어지면 그 스냅샷 줄은 restic이 에러 메시지에 옮긴 파일 이름 같은 텍스트일 수 있기 때문입니다. 다른 프로세스(예: `ExecStartPost`의 `restic forget`)의 줄은 스냅샷에 영향을 주지 않습니다. 재부팅으로 중단된 실행은 스냅샷 줄이 있어도 백업으로 세지 않습니다. 에러 출력이 길면 앞부분과 마지막 5줄만 보내고 그 사이는 `… 외 N줄`로 줄입니다.
 - `maxRunTime`이 지나도 끝나지 않으면 `restic 백업: 아직 끝나지 않음`을 한 번 알립니다. 그 뒤에 끝나면 결과를 다시 알립니다.
 - 백업 도중 호스트가 재부팅되면, 새 부팅의 journal 엔트리를 읽을 때 `restic 백업: 재부팅으로 중단`을 경고로 알립니다. systemd가 이 실행의 종료 메시지를 남기지 못하기 때문입니다.
-- `staleAfter` 동안 새 스냅샷이 없으면 `restic 백업 누락`을 한 번 알리고, 다음 백업은 `(누락 해소)`를 붙여 알립니다. 백업이 실행 중이거나 에이전트가 밀린 journal을 읽는 동안에는 판단을 미룹니다.
+- `staleAfter` 동안 새 스냅샷이 없으면 `restic 백업 누락`을 한 번 알리고, 다음 백업은 `(누락 해소)`를 붙여 알립니다. 백업이 실행 중이어도 `staleAfter`가 지났으면 알립니다. 백업이 멈춰 있어도 알림이 늦어지지 않게 하기 위해서입니다. 다만 에이전트가 시작한 뒤 journal 끝까지 한 번 읽기 전에는 판단을 미룹니다. 아직 읽지 않은 엔트리에 스냅샷이 있을 수 있기 때문입니다.
 
 restic 출력이 없는 실행은 알리지 않고 에이전트 로그에만 남깁니다. `ExecStartPre`에서 실패해 restic이 실행되지 않은 경우입니다. 에이전트가 백업 도중에 시작되어도 restic은 요약을 끝에 출력하므로 결과를 알립니다.
 
@@ -161,11 +161,11 @@ restic 출력은 root(`_UID` 0)가 stdout/stderr로 남긴 것만 인정합니�
 - `-q`: 출력이 없어 실행을 알리지 않고, `staleAfter` 뒤에 백업 누락을 알립니다.
 - `--skip-if-unchanged`: 변경이 없어 스냅샷을 만들지 않은 실행을 `스냅샷 확인 안 됨`으로 알리고, 스냅샷이 기록되지 않아 백업 누락도 알립니다.
 - `-v`: 추가로 출력되는 줄이 완료 알림 본문에 붙습니다.
-- 래퍼 스크립트로 실행: journal의 `_COMM`이 스크립트 이름이 되므로 `comms`에 그 이름을 적어야 합니다.
+- 래퍼 스크립트로 실행: journal의 `_COMM`이 스크립트 이름이 되므로 `comms`에 그 이름을 적어야 합니다. 커널이 `_COMM`을 15바이트로 자르므로 `comms` 항목은 15바이트 이하여야 하며, 더 길면 설정 검증이 에러를 냅니다. 긴 이름의 스크립트는 15바이트 이하로 짓습니다.
 
 실행이 끝났는지는 systemd가 남기는 유닛 종료 메시지로 판단합니다. restic은 터미널이 아니면 백업 중에 진행 상황을 출력하지 않으므로, 실행 중인 백업은 끝나거나 `maxRunTime`이 지나거나 재부팅으로 중단될 때까지 journal cursor 저장을 미룹니다. `maxRunTime`은 에이전트가 첫 출력을 받은 뒤의 시간과 journal 시각으로 잰 시간 중 긴 쪽으로 판단하므로, 에이전트가 재시작해 같은 실행을 다시 읽어도 처음부터 다시 재지 않습니다. journald는 restic 출력과 종료 메시지를 따로 받아 순서가 바뀔 수 있으므로, 종료 메시지를 받은 뒤 10초 기다렸다가 알립니다.
 
-마지막 스냅샷 기록은 `stateDir`의 `restic-backup` 파일에 저장합니다. 기록이 없거나 손상되었으면 에이전트가 시작한 시각부터 잽니다. 파일을 읽지 못하면 파일은 그대로 두고 이번 실행 동안만 시작 시각부터 잽니다. 그 뒤 다시 읽은 journal에서 이전 스냅샷이 나오면 그 스냅샷을 기록합니다.
+마지막 스냅샷 기록은 `stateDir`의 `restic-backup` 파일에 저장합니다. 기록이 없거나 손상되었으면 에이전트가 시작한 시각부터 잽니다. 파일을 읽지 못하면 파일은 그대로 두고 이번 실행 동안만 시작 시각부터 잽니다. 그 뒤 다시 읽은 journal에서 이전 스냅샷이 나오면 그 스냅샷을 기록합니다. journal cursor를 이어 읽지 못하고 시작한 경우(cursor 파일이 없거나 손상되었거나 journal이 거부한 경우)에는 감시하지 않은 구간의 백업을 알 수 없으므로, 기록된 스냅샷과 호스트는 그대로 두고 시작 시각부터 잽니다.
 
 ### ResticCheckAlert
 
@@ -203,7 +203,7 @@ podman secret 이름을 바꾸면 `Secret=` 줄의 첫 값만 바꿉니다. `tar
 
 - `apiVersion`은 `elwatch/v1alpha1`이어야 합니다. 모르는 `kind`, 모르는 키(최상위와 `spec` 모두), 중복 키는 에러입니다.
 - 같은 `kind`가 두 번 나오면 에러입니다.
-- `units`, `comms`, `exes`는 빈 리스트일 수 없고, 항목은 비어 있지 않아야 하며 제어 문자를 포함할 수 없습니다.
+- `units`, `comms`, `exes`는 빈 리스트일 수 없고, 항목은 비어 있지 않아야 하며 제어 문자를 포함할 수 없습니다. `comms` 항목은 15바이트 이하여야 합니다.
 - 경로(`journalDir`, `stateDir`, `exes` 항목)는 절대 경로이고 제어 문자를 포함할 수 없습니다.
 - `ignore` 항목은 올바른 systemd 유닛 이름이어야 합니다.
 - `staleAfter`와 `maxRunTime`은 `1h` 이상의 Go duration이어야 합니다.
@@ -292,21 +292,19 @@ sudo systemctl restart elwatch.service
 
 ## 환경변수에서 옮기기
 
-`ELWATCH_*` 환경변수는 더 이상 읽지 않으므로 quadlet의 `Environment=` 줄은 지워 주십시오. 동작이 하나 바뀝니다. 이전에는 모든 기능이 항상 켜졌지만 이제는 문서가 있는 기능만 켜집니다.
+`ELWATCH_*` 환경변수는 더 이상 읽지 않으므로 quadlet의 `Environment=` 줄은 지워 주십시오. 동작이 하나 바뀝니다. 이전에는 모든 기능이 항상 켜졌지만 이제는 문서가 있는 기능만 켜집니다. 표에는 v0.1.1이 읽던 변수만 있습니다.
 
 | 환경변수 | kind / 필드 |
 |---|---|
 | `ELWATCH_JOURNAL_DIR` | `Agent.spec.journalDir` |
 | `ELWATCH_STATE_DIR` | `Agent.spec.stateDir` |
 | `ELWATCH_LOG_LEVEL` | `Agent.spec.logLevel` |
-| `ELWATCH_DISCORD_WEBHOOK_FILE` | `DiscordNotifier` 문서 (경로는 `/run/elwatch/secrets/discord-webhook`로 고정) |
-| `ELWATCH_HEARTBEAT_URL_FILE` | `Heartbeat` 문서 (경로는 `/run/elwatch/secrets/heartbeat-url`로 고정) |
+| `ELWATCH_DISCORD_WEBHOOK_FILE` | `DiscordNotifier` 문서 (경로는 `/run/elwatch/secrets/discord-webhook`로 고정. v0.1.1의 quadlet은 `/run/elwatch/discord-webhook`이었으므로 `Secret=`의 `target=`도 바꿔야 합니다) |
 | `ELWATCH_SSH_UNITS` | `SSHLoginAlert.spec.units` |
 | `ELWATCH_SSH_COMMS` | `SSHLoginAlert.spec.comms` |
 | `ELWATCH_SSH_EXES` | `SSHLoginAlert.spec.exes` |
 | `ELWATCH_SECUPDATE_UNITS` | `SecurityUpdateAlert.spec.units` |
 | `ELWATCH_SECUPDATE_COMMS` | `SecurityUpdateAlert.spec.comms` |
-| `ELWATCH_UNITFAIL_IGNORE` | `UnitFailureAlert.spec.ignore` |
 
 ## 디렉터리 설정과 secret 이름에서 옮기기
 
@@ -314,5 +312,5 @@ sudo systemctl restart elwatch.service
 
 - 기본 경로가 `/etc/elwatch`(디렉터리)에서 `/etc/elwatch/elwatch.yaml`(파일)로 바뀝니다. 디렉터리에 파일을 나눠 두었다면 하나로 합칩니다. `-f`에 디렉터리를 주면 에러입니다.
 - `DiscordNotifier.spec.webhookURLSecret`과 `Heartbeat.spec.pingURLSecret`은 없어졌고, 남아 있으면 모르는 키로 에러입니다. 지워 주십시오.
-- quadlet의 `Secret=` target이 `/run/elwatch/secrets/discord-webhook`, `/run/elwatch/secrets/heartbeat-url`로 바뀝니다. `deploy/quadlet/elwatch.container`를 다시 설치합니다. podman secret 이름은 그대로입니다.
+- quadlet의 `Secret=` target이 바뀝니다. v0.1.1에서 올리면 discord는 `/run/elwatch/discord-webhook`에서 `/run/elwatch/secrets/discord-webhook`으로 바뀌고, heartbeat는 `/run/elwatch/secrets/heartbeat-url`입니다. `deploy/quadlet/elwatch.container`를 다시 설치합니다. podman secret 이름은 그대로입니다.
 - `config default` 명령은 없어졌습니다. 기준 설정은 `deploy/config/elwatch.yaml`입니다.

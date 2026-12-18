@@ -1,6 +1,6 @@
 # 0019. 26시간 동안 새 스냅샷이 없으면 백업 누락을 한 번 알림
 
-- Status: accepted
+- Status: superseded by 0020
 - Date: 2026-12-17
 
 ## Context

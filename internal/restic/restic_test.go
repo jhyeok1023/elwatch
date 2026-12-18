@@ -333,14 +333,17 @@ func TestIssuesCapped(t *testing.T) {
 	}
 	c.now = func() time.Time { return t0 }
 	var lines []string
-	for i := range 5 {
+	for i := range 10 {
 		lines = append(lines, fmt.Sprintf("error: open /f%d: permission denied", i))
 	}
 	addAll(t, c, append(lines, backupFirstRun...), ResultSuccess)
 
 	r := readyOne(t, c)
-	if len(r.Issues) != 2 || r.OmittedIssues != 3 {
-		t.Errorf("issues = %d, omitted = %d, want 2 and 3", len(r.Issues), r.OmittedIssues)
+	if len(r.Issues) != 2 || len(r.TailIssues) != maxTailIssues || r.OmittedIssues != 3 {
+		t.Errorf("issues = %d, tail = %d, omitted = %d, want 2, %d and 3", len(r.Issues), len(r.TailIssues), r.OmittedIssues, maxTailIssues)
+	}
+	if want := "error: open /f9: permission denied"; r.TailIssues[maxTailIssues-1] != want {
+		t.Errorf("last tail line = %q, want %q", r.TailIssues[maxTailIssues-1], want)
 	}
 	if r.Summary.Snapshot != "50dd7c39" {
 		t.Errorf("snapshot = %q, want the summary kept after the cap", r.Summary.Snapshot)
@@ -571,5 +574,90 @@ func TestLongMaxRunTimeDoesNotOverflow(t *testing.T) {
 	c.Ready(t0.Add(time.Second))
 	if c.Len() != 1 {
 		t.Errorf("Len = %d, want the run kept", c.Len())
+	}
+}
+
+func outputEntryPID(pid, msg string) journal.Entry {
+	e := outputEntry(invID, msg)
+	e.Fields["_PID"] = pid
+	return e
+}
+
+func TestForgedSnapshotWithoutFatalDiscarded(t *testing.T) {
+	// restic exits without a "Fatal: " line when it is canceled or hits a
+	// generic error, so the quoted snapshot line is followed by other text.
+	c := newCollector(t)
+	for _, l := range []string{"error: lstat /home/mallory/x", "snapshot deadbeef saved", "y: context canceled"} {
+		if _, err := c.Add(outputEntryPID("100", l)); err != nil {
+			t.Fatalf("Add(%q): %v", l, err)
+		}
+	}
+	if _, err := c.Add(endEntry(invID, "exit-code", t0)); err != nil {
+		t.Fatalf("Add(end): %v", err)
+	}
+	if r := readyOne(t, c); r.Summary.Snapshot != "" {
+		t.Errorf("Snapshot = %q, want none", r.Summary.Snapshot)
+	}
+}
+
+func TestSnapshotKeptAgainstOtherProcess(t *testing.T) {
+	c := newCollector(t)
+	steps := []struct{ pid, line string }{
+		{"100", "snapshot 50dd7c39 saved"},
+		{"100", incompleteLine},
+		{"100", ""},
+		{"200", "Fatal: unable to open repository"},
+	}
+	for _, st := range steps {
+		if _, err := c.Add(outputEntryPID(st.pid, st.line)); err != nil {
+			t.Fatalf("Add(%q): %v", st.line, err)
+		}
+	}
+	if _, err := c.Add(endEntry(invID, "exit-code", t0)); err != nil {
+		t.Fatalf("Add(end): %v", err)
+	}
+	r := readyOne(t, c)
+	if r.Summary.Snapshot != "50dd7c39" || !r.Summary.Incomplete {
+		t.Errorf("summary = %+v, want the snapshot kept", r.Summary)
+	}
+}
+
+func TestIssuesKeepFinalFatal(t *testing.T) {
+	var lines []string
+	for i := range 25 {
+		lines = append(lines, fmt.Sprintf("error: open /f%d: permission denied", i))
+	}
+	fatal := "Fatal: unable to save snapshot: no space left on device"
+	c := newCollector(t)
+	addAll(t, c, append(lines, fatal), "exit-code")
+	r := readyOne(t, c)
+	if got := r.TailIssues[len(r.TailIssues)-1]; got != fatal {
+		t.Errorf("last tail line = %q, want %q", got, fatal)
+	}
+	if want := 26 - c.cfg.MaxIssues - maxTailIssues; r.OmittedIssues != want {
+		t.Errorf("omitted = %d, want %d", r.OmittedIssues, want)
+	}
+}
+
+func TestOverdueRunCountedAgainOnOutput(t *testing.T) {
+	c := newCollector(t)
+	if _, err := c.Add(outputEntry(invID, "using parent snapshot 189a4eca")); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	overdue := t0.Add(48*time.Hour + time.Second)
+	if rs := c.Ready(overdue); len(rs) != 1 {
+		t.Fatalf("Ready = %d reports, want the overdue report", len(rs))
+	}
+	if c.Len() != 0 {
+		t.Fatalf("Len = %d, want 0 after the overdue report", c.Len())
+	}
+	if _, err := c.Add(outputEntry(invID, "snapshot 50dd7c39 saved")); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if c.Len() != 1 {
+		t.Errorf("Len = %d after new output, want 1", c.Len())
+	}
+	if rs := c.Ready(overdue.Add(time.Hour)); len(rs) != 0 {
+		t.Errorf("Ready = %+v, want no second overdue report", rs)
 	}
 }
