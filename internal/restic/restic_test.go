@@ -475,3 +475,101 @@ func TestSummaryLookalikesAreIssues(t *testing.T) {
 		t.Errorf("issues = %q, want %q", r.Issues, lines)
 	}
 }
+
+func TestAddedSmallSizesPadded(t *testing.T) {
+	var s Summary
+	if !s.parseLine("Added to the repository: 0 B   (0 B   stored)") {
+		t.Fatal("padded Added line not parsed")
+	}
+	if s.Added != "0 B" || s.Stored != "0 B" {
+		t.Errorf("Added, Stored = %q, %q; want 0 B, 0 B", s.Added, s.Stored)
+	}
+}
+
+func TestFatalDiscardsEarlierSnapshot(t *testing.T) {
+	// The file name "x\nsnapshot deadbeef saved\ny" in an error message
+	// yields a snapshot line that restic did not write as its report.
+	lines := []string{
+		"error: lstat /home/mallory/x",
+		"snapshot deadbeef saved",
+		"y: permission denied",
+		"Fatal: unable to save snapshot: no space left on device",
+	}
+	c := newCollector(t)
+	addAll(t, c, lines, "exit-code")
+	if r := readyOne(t, c); r.Summary.Snapshot != "" {
+		t.Errorf("Snapshot = %q, want none after a fatal error", r.Summary.Snapshot)
+	}
+}
+
+func TestRunInterruptedByReboot(t *testing.T) {
+	c := newCollector(t)
+	e := outputEntry(invID, "using parent snapshot 189a4eca")
+	e.Fields["_BOOT_ID"] = "1111"
+	if _, err := c.Add(e); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	same := outputEntry("fedcba9876543210fedcba9876543210", "x")
+	same.Fields["_SYSTEMD_UNIT"] = "other.service"
+	same.Fields["_BOOT_ID"] = "1111"
+	same.Realtime = t0.Add(time.Minute)
+	if _, err := c.Add(same); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if c.Len() != 1 {
+		t.Fatalf("Len = %d after an entry of the same boot, want 1", c.Len())
+	}
+
+	next := endEntry("fedcba9876543210fedcba9876543210", ResultSuccess, t0.Add(time.Hour))
+	next.Fields["UNIT"] = "other.service"
+	next.Fields["_BOOT_ID"] = "2222"
+	if _, err := c.Add(next); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	r := readyOne(t, c)
+	if !r.Interrupted || r.Result != "" {
+		t.Errorf("report = %+v, want an interrupted run", r)
+	}
+	if c.Len() != 0 {
+		t.Errorf("Len = %d, want the interrupted run released", c.Len())
+	}
+}
+
+func TestOverdueByJournalTime(t *testing.T) {
+	// After a restart, the agent reads a run that began 49h earlier in
+	// journal time. It is overdue although the collector just received it.
+	c := newCollector(t)
+	if _, err := c.Add(outputEntry(invID, "using parent snapshot 189a4eca")); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	later := outputEntry("fedcba9876543210fedcba9876543210", "x")
+	later.Fields["_SYSTEMD_UNIT"] = "other.service"
+	later.Realtime = t0.Add(49 * time.Hour)
+	if _, err := c.Add(later); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+
+	if rs := c.Ready(t0); len(rs) != 1 || rs[0].Result != "" {
+		t.Errorf("Ready = %+v, want one unfinished report", rs)
+	}
+	if c.Len() != 0 {
+		t.Errorf("Len = %d, want the overdue run to release the cursor", c.Len())
+	}
+}
+
+func TestLongMaxRunTimeDoesNotOverflow(t *testing.T) {
+	cfg := DefaultBackupConfig()
+	cfg.MaxRunTime = 1_500_000 * time.Hour
+	c, err := NewCollector(cfg)
+	if err != nil {
+		t.Fatalf("NewCollector: %v", err)
+	}
+	c.now = func() time.Time { return t0 }
+	if _, err := c.Add(outputEntry(invID, "x")); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	c.Ready(t0.Add(time.Second))
+	if c.Len() != 1 {
+		t.Errorf("Len = %d, want the run kept", c.Len())
+	}
+}

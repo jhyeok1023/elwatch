@@ -119,7 +119,7 @@ SSH 로그인 알림을 켠 경우, `journalctl`이 몇 분 지난 sshd 엔트�
 
 ### 5.1 설정 파일
 
-설정은 `/etc/elwatch/elwatch.yaml` 파일 하나다. 형식과 필드는 [docs/configuration.md](configuration.md)에 있다. 기준 설정 `deploy/config/elwatch.yaml`은 모든 기능을 기본값으로 켠다. 쓰지 않는 기능(예: heartbeat)의 문서는 지운다. 설정이 없으면 에이전트는 시작하지 않는다.
+설정은 `/etc/elwatch/elwatch.yaml` 파일 하나다. 형식과 필드는 [docs/configuration.md](configuration.md)에 있다. 기준 설정 `deploy/config/elwatch.yaml`은 restic 알림을 뺀 모든 기능을 기본값으로 켠다. 쓰지 않는 기능(예: heartbeat)의 문서는 지우고, restic을 쓰는 호스트에서는 파일 끝의 restic 알림 주석을 푼다. 설정이 없으면 에이전트는 시작하지 않는다.
 
 SELinux Enforcing을 전제로, 디렉터리를 `container_file_t`로 영구 라벨링한다 (ADR 0014). `:Z`, `chcon`, `setenforce 0`은 쓰지 않는다.
 

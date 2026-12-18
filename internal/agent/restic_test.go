@@ -1,6 +1,8 @@
 package agent
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -33,15 +35,16 @@ var resticBackupOutput = []string{
 }
 
 type fakeBackups struct {
-	mu    sync.Mutex
-	b     state.Backup
-	saves int
+	mu      sync.Mutex
+	b       state.Backup
+	loadErr error
+	saves   int
 }
 
 func (s *fakeBackups) LoadBackup() (state.Backup, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.b, nil
+	return s.b, s.loadErr
 }
 
 func (s *fakeBackups) SaveBackup(b state.Backup) error {
@@ -435,5 +438,100 @@ func TestResticSpoofedOutputLogged(t *testing.T) {
 	}
 	if msgs := h.notifier.Messages(); len(msgs) != 0 {
 		t.Errorf("messages = %+v, want none", msgs)
+	}
+}
+
+func TestResticStaleWaitsForRunningBackup(t *testing.T) {
+	initial := state.Backup{Since: time.Now().Add(-27 * time.Hour), Snapshot: "50dd7c39"}
+	entries := []journal.Entry{resticOutput("b0", backupUnit, "using parent snapshot 50dd7c39", time.Now())}
+	h := newResticHarness(t, entries, initial, WithTickInterval(time.Millisecond))
+	h.run(t, func() bool {
+		time.Sleep(20 * time.Millisecond)
+		return true
+	})
+	if msgs := h.notifier.Messages(); len(msgs) != 0 {
+		t.Errorf("messages = %+v, want none while the backup runs", msgs)
+	}
+}
+
+func TestResticStaleWaitsForBacklog(t *testing.T) {
+	// The agent was stopped for 30h. The journal it reads on start holds many
+	// older entries and then a backup that finished 20h ago.
+	now := time.Now()
+	initial := state.Backup{Since: now.Add(-30 * time.Hour), Snapshot: "50dd7c39"}
+	var entries []journal.Entry
+	for i := range 300 {
+		entries = append(entries, sshEntry(fmt.Sprintf("s%d", i), "Accepted publickey for alice from 192.0.2.1 port 50000 ssh2: ED25519 SHA256:abc"))
+	}
+	entries = append(entries, resticRun("b", backupUnit, resticBackupOutput, restic.ResultSuccess, now.Add(-20*time.Hour))...)
+	h := newResticHarness(t, entries, initial, WithTickInterval(time.Millisecond))
+	h.run(t, func() bool { return h.backups.Get().Snapshot == "127a8d8b" })
+
+	var titles []string
+	for _, m := range h.resticMessages() {
+		titles = append(titles, m.Title)
+	}
+	if want := []string{"restic 백업 완료"}; !reflect.DeepEqual(titles, want) {
+		t.Errorf("titles = %q, want %q", titles, want)
+	}
+}
+
+// cancelNotifier stops the agent while it sends the recovery alert.
+type cancelNotifier struct {
+	cancel context.CancelFunc
+}
+
+func (n *cancelNotifier) Notify(ctx context.Context, m notify.Message) error {
+	if m.Title == "restic 백업 완료 (누락 해소)" {
+		n.cancel()
+		return ctx.Err()
+	}
+	return nil
+}
+
+func TestResticRecoveryKeptWhenNotDelivered(t *testing.T) {
+	initial := state.Backup{Since: time.Now().Add(-30 * time.Hour), Snapshot: "50dd7c39", Stale: true}
+	at := time.Now().Add(-time.Hour)
+	h := newResticHarness(t, resticRun("b", backupUnit, resticBackupOutput, restic.ResultSuccess, at), initial)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.agent.notifier = &cancelNotifier{cancel: cancel}
+	if err := h.agent.Run(ctx); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := h.backups.Get(); got != initial {
+		t.Errorf("backup = %+v, want %+v kept for the replay after a restart", got, initial)
+	}
+}
+
+func TestResticRunInterruptedByReboot(t *testing.T) {
+	out := resticOutput("b0", backupUnit, "using parent snapshot 50dd7c39", t0)
+	out.Fields["_BOOT_ID"] = "1111"
+	booted := sshEntry("s0", "Accepted publickey for alice from 192.0.2.1 port 50000 ssh2: ED25519 SHA256:abc")
+	booted.Realtime = t0.Add(time.Hour)
+	booted.Fields["_BOOT_ID"] = "2222"
+	h := newResticHarness(t, []journal.Entry{out, booted}, state.Backup{Since: time.Now()})
+	h.run(t, func() bool { return len(h.resticMessages()) == 1 })
+
+	m := h.resticMessages()[0]
+	if m.Title != "restic 백업: 재부팅으로 중단" || m.Severity != notify.SeverityWarning || fieldMap(m)["결과"] != "재부팅으로 중단" {
+		t.Errorf("message = %+v", m)
+	}
+}
+
+func TestResticUnreadableRecordKept(t *testing.T) {
+	store := &fakeBackups{loadErr: errors.New("input/output error")}
+	h := newResticHarness(t, nil, state.Backup{}, WithTickInterval(time.Millisecond))
+	h.backups = store
+	h.agent.backupStore = store
+	h.run(t, func() bool {
+		time.Sleep(20 * time.Millisecond)
+		return true
+	})
+	if store.saves != 0 {
+		t.Errorf("saves = %d, want the unreadable record left alone", store.saves)
+	}
+	if !strings.Contains(h.logs.String(), "load last restic backup") {
+		t.Errorf("logs lack the load error:\n%s", h.logs.String())
 	}
 }

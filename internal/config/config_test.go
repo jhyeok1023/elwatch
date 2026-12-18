@@ -245,6 +245,8 @@ func TestLoadErrors(t *testing.T) {
 		{"staleAfter number", discordDoc + sep + backupDoc + "spec:\n  staleAfter: 26\n", "spec.staleAfter"},
 		{"short maxRunTime", discordDoc + sep + backupDoc + "spec:\n  maxRunTime: 10m\n", "spec.maxRunTime: want a duration of at least 1h0m0s, such as 48h"},
 		{"empty restic comms", discordDoc + sep + backupDoc + "spec:\n  comms: []\n", "spec.comms: must not be empty"},
+		{"template restic unit", discordDoc + sep + backupDoc + "spec:\n  units: [restic-backup@.service]\n", "spec.units[0]: unit name is a template without an instance"},
+		{"restic check unit without suffix", discordDoc + sep + checkDoc + "spec:\n  units: [restic-check]\n", "spec.units[0]: unit name has an unknown type suffix"},
 		{"shared restic unit", discordDoc + sep + backupDoc + sep + checkDoc + "spec:\n  units: [restic-backup.service]\n", "ResticBackupAlert and ResticCheckAlert list the same unit"},
 		{"size cap", valid + "# " + strings.Repeat("x", maxConfigFileSize) + "\n", "exceeds"},
 	}
@@ -321,7 +323,7 @@ func TestLoadExample(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if want := []string{"SSHLoginAlert", "SecurityUpdateAlert", "UnitFailureAlert", "ResticBackupAlert", "Heartbeat"}; !reflect.DeepEqual(got.Enabled(), want) {
+	if want := []string{"SSHLoginAlert", "SecurityUpdateAlert", "UnitFailureAlert", "Heartbeat"}; !reflect.DeepEqual(got.Enabled(), want) {
 		t.Errorf("Enabled = %v, want %v", got.Enabled(), want)
 	}
 }

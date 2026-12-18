@@ -126,6 +126,11 @@ type Agent struct {
 	// lastBackup is the newest restic backup, or when watching began.
 	lastBackup state.Backup
 
+	// lastHandled is when the agent last finished handling an entry, and
+	// lastRealtime that entry's journal time.
+	lastHandled  time.Time
+	lastRealtime time.Time
+
 	// lastHeartbeat is the time of the last heartbeat attempt, whether it
 	// succeeded or not.
 	lastHeartbeat time.Time
@@ -235,6 +240,7 @@ func (a *Agent) read(ctx context.Context, out chan<- nextResult) {
 }
 
 func (a *Agent) handle(ctx context.Context, e journal.Entry) {
+	defer func() { a.lastHandled, a.lastRealtime = a.now(), e.Realtime }()
 	a.handleSSH(ctx, e)
 	a.handleUnitFailure(ctx, e)
 	a.addUpdate(e)

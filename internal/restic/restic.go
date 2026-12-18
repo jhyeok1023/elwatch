@@ -1,9 +1,10 @@
 // Package restic groups the output of restic services, as recorded in the
 // systemd journal, into one report per service invocation.
 //
-// A run ends when systemd logs that its unit finished, successfully or not.
-// Unlike dnf-automatic, restic prints nothing while a backup is in progress
-// unless it writes to a terminal, so silence does not mean that a run ended.
+// A run ends when systemd logs that its unit finished, successfully or not, or
+// when the host boots again before that. Unlike dnf-automatic, restic prints
+// nothing while a backup is in progress unless it writes to a terminal, so
+// silence does not mean that a run ended.
 package restic
 
 import (
@@ -31,6 +32,7 @@ const (
 	maxResultLen    = 32
 	outputTransport = "stdout"
 	managerComm     = "systemd"
+	fatalPrefix     = "Fatal: "
 
 	// successMessageID is systemd's catalog ID for "Deactivated successfully",
 	// and failureMessageID the one for "Failed with result".
@@ -57,8 +59,10 @@ type Config struct {
 	Comms []string
 
 	// MaxRunTime is how long after its first entry a run may go without an
-	// end before Ready reports it as unfinished. It is measured on the
-	// collector's clock from when entries are received.
+	// end before Ready reports it as unfinished. It is the longer of the time
+	// on the collector's clock since the first entry was received and the
+	// journal time between the first entry and the newest entry offered to
+	// Add, so that a restart that reads the run again does not reset it.
 	MaxRunTime time.Duration
 
 	// EndGrace is how long Ready waits after a run's end before reporting it.
@@ -100,11 +104,15 @@ type Report struct {
 	Host         string
 	// Result is ResultSuccess or a systemd UNIT_RESULT value. It is empty
 	// for a run that exceeded MaxRunTime; such a run is reported again with
-	// its result if it ends while still buffered.
+	// its result if it ends while still buffered. It is also empty for an
+	// interrupted run.
 	Result string
+	// Interrupted reports that the host booted again before the run ended,
+	// so systemd never logged its end.
+	Interrupted bool
 	// HasOutput reports whether restic logged anything during the run. A run
 	// first seen through its end, such as one that failed before restic
-	// started or began before the agent was watching, has none.
+	// started, has none.
 	HasOutput     bool
 	Summary       Summary
 	Issues        []string
@@ -122,11 +130,15 @@ type Collector struct {
 	// released holds the IDs of recently reported runs, oldest first, so that
 	// output stored after the report does not start a new run.
 	released []string
-	now      func() time.Time
+	// latest is the newest Realtime of the entries offered to Add.
+	latest time.Time
+	now    func() time.Time
 }
 
 type run struct {
 	report Report
+	// boot is the _BOOT_ID of the run's first entry.
+	boot string
 	// firstSeen is when the first entry of the run was received.
 	firstSeen time.Time
 	// endSeen is when the end of the run was received, or zero.
@@ -174,7 +186,9 @@ func NewCollector(cfg Config) (*Collector, error) {
 //
 // Entries from units that are not configured, entries from other processes of
 // a configured unit, entries without a MESSAGE and entries of a run that was
-// already reported as ended are ignored with (false, nil). An entry from a
+// already reported as ended are ignored with (false, nil). Every entry still
+// advances the collector's journal time, and one from another boot ends the
+// buffered runs of earlier boots as interrupted. An entry from a
 // configured comm that was not written to stdout by a root process, or lacks
 // a well-formed invocation ID, yields an error wrapping ErrUntrustedSource.
 //
@@ -183,6 +197,7 @@ func NewCollector(cfg Config) (*Collector, error) {
 // report if no output was seen. An entry that would start a new invocation
 // beyond the concurrency cap yields ErrTooManyInvocations and is dropped.
 func (c *Collector) Add(e journal.Entry) (bool, error) {
+	c.observe(e)
 	unit := e.Fields["_SYSTEMD_UNIT"]
 	if unit == ManagerScope {
 		return false, c.markFinished(e)
@@ -215,6 +230,24 @@ func (c *Collector) Add(e journal.Entry) (bool, error) {
 	return true, nil
 }
 
+// observe advances the journal time to e and marks the unfinished runs of an
+// earlier boot as interrupted: systemd can no longer log their end.
+func (c *Collector) observe(e journal.Entry) {
+	if e.Realtime.After(c.latest) {
+		c.latest = e.Realtime
+	}
+	boot := e.Fields["_BOOT_ID"]
+	if boot == "" {
+		return
+	}
+	for _, ru := range c.runs {
+		if ru.endSeen.IsZero() && ru.boot != "" && ru.boot != boot && e.Realtime.After(ru.report.End) {
+			ru.report.Interrupted = true
+			ru.endSeen = c.now()
+		}
+	}
+}
+
 // lookup returns the buffered run of id, starting one at e if there is none.
 func (c *Collector) lookup(id, unit string, e journal.Entry) (*run, error) {
 	ru := c.runs[id]
@@ -231,6 +264,7 @@ func (c *Collector) lookup(id, unit string, e journal.Entry) (*run, error) {
 				Start:        e.Realtime,
 				End:          e.Realtime,
 			},
+			boot:      e.Fields["_BOOT_ID"],
 			firstSeen: c.now(),
 		}
 		c.runs[id] = ru
@@ -248,6 +282,12 @@ func (c *Collector) lookup(id, unit string, e journal.Entry) (*run, error) {
 }
 
 func (c *Collector) addLine(r *Report, line string) {
+	// restic exits after a fatal error, so a snapshot line before one was not
+	// restic's own report. It can be text that restic quoted, such as a file
+	// name with a newline in an error message.
+	if strings.HasPrefix(line, fatalPrefix) {
+		r.Summary.Snapshot = ""
+	}
 	if r.Summary.parseLine(line) || isProgress(line) {
 		return
 	}
@@ -298,23 +338,25 @@ func (c *Collector) markFinished(e journal.Entry) error {
 }
 
 // Ready returns the reports that are due, ordered by Start and then
-// InvocationID: runs whose end was received at least EndGrace before now,
-// which are removed, and runs that exceeded MaxRunTime without an end, which
-// are reported once as unfinished and kept so that their end is still
-// reported. An unfinished run is dropped without a report once it exceeds
-// twice MaxRunTime.
+// InvocationID: runs whose end, or interruption, was received at least
+// EndGrace before now, which are removed, and runs that exceeded MaxRunTime
+// without an end, which are reported once as unfinished and kept so that
+// their end is still reported. An unfinished run is dropped without a report
+// once it exceeds twice MaxRunTime.
 func (c *Collector) Ready(now time.Time) []Report {
 	var out []Report
 	for id, ru := range c.runs {
+		age := c.age(ru, now)
 		switch {
 		case !ru.endSeen.IsZero():
 			if now.Sub(ru.endSeen) >= c.cfg.EndGrace {
 				out = append(out, ru.report)
 				c.release(id)
 			}
-		case now.Sub(ru.firstSeen) > 2*c.cfg.MaxRunTime:
+		// Subtracting instead of doubling MaxRunTime cannot overflow.
+		case age-c.cfg.MaxRunTime > c.cfg.MaxRunTime:
 			c.release(id)
-		case !ru.overdue && now.Sub(ru.firstSeen) > c.cfg.MaxRunTime:
+		case !ru.overdue && age > c.cfg.MaxRunTime:
 			ru.overdue = true
 			out = append(out, ru.report)
 		}
@@ -326,6 +368,11 @@ func (c *Collector) Ready(now time.Time) []Report {
 		return strings.Compare(a.InvocationID, b.InvocationID)
 	})
 	return out
+}
+
+// age returns how long ru has run as of now. See Config.MaxRunTime.
+func (c *Collector) age(ru *run, now time.Time) time.Duration {
+	return max(now.Sub(ru.firstSeen), c.latest.Sub(ru.report.Start))
 }
 
 // release forgets the run of id and remembers that it ended.

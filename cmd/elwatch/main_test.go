@@ -153,7 +153,7 @@ func TestValidateDirectory(t *testing.T) {
 
 func TestValidateExample(t *testing.T) {
 	code, stdout, stderr := cli("validate", "-f", "../../deploy/config/elwatch.yaml")
-	want := "enabled features: SSHLoginAlert, SecurityUpdateAlert, UnitFailureAlert, ResticBackupAlert, Heartbeat\nconfiguration is valid\n"
+	want := "enabled features: SSHLoginAlert, SecurityUpdateAlert, UnitFailureAlert, Heartbeat\nconfiguration is valid\n"
 	if code != 0 || stdout != want || stderr != "" {
 		t.Errorf("validate = %d, %q, %q; want 0, %q", code, stdout, stderr, want)
 	}

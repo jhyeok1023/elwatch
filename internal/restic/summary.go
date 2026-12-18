@@ -15,10 +15,11 @@ const (
 )
 
 var (
-	snapshotRE  = regexp.MustCompile(`\Asnapshot ([0-9a-f]{8,64}) saved\z`)
-	filesRE     = regexp.MustCompile(`\AFiles: +` + countRE + ` new, +` + countRE + ` changed, +` + countRE + ` unmodified\z`)
-	dirsRE      = regexp.MustCompile(`\ADirs: +` + countRE + ` new, +` + countRE + ` changed, +` + countRE + ` unmodified\z`)
-	addedRE     = regexp.MustCompile(`\AAdded to the repository: (` + sizeRE + `) \((` + sizeRE + `) stored\)\z`)
+	snapshotRE = regexp.MustCompile(`\Asnapshot ([0-9a-f]{8,64}) saved\z`)
+	filesRE    = regexp.MustCompile(`\AFiles: +` + countRE + ` new, +` + countRE + ` changed, +` + countRE + ` unmodified\z`)
+	dirsRE     = regexp.MustCompile(`\ADirs: +` + countRE + ` new, +` + countRE + ` changed, +` + countRE + ` unmodified\z`)
+	// restic pads sizes to five characters, as in "0 B   (0 B   stored)".
+	addedRE     = regexp.MustCompile(`\AAdded to the repository: (` + sizeRE + `) +\((` + sizeRE + `) +stored\)\z`)
 	processedRE = regexp.MustCompile(`\Aprocessed ` + countRE + ` files, (` + sizeRE + `) in (` + durationRE + `)\z`)
 
 	// progressRE matches empty lines and the informational lines of backup and

@@ -13,6 +13,10 @@ import (
 	"github.com/jhyeok1023/elwatch/internal/state"
 )
 
+// backlogLag is how far behind now the journal time of the last handled
+// entry may be before the agent counts itself as still reading old entries.
+const backlogLag = time.Minute
+
 // BackupStore persists the newest restic backup, so that a missing backup is
 // noticed across restarts.
 type BackupStore interface {
@@ -69,13 +73,20 @@ func (a *Agent) sendBackupReport(ctx context.Context, r restic.Report) {
 	switch {
 	case !r.HasOutput:
 		a.logSilentRun(r)
-	case r.Result == "":
+	case r.Interrupted && r.Summary.Snapshot == "":
+		a.send(ctx, resticProblemMessage(r, "restic 백업: 재부팅으로 중단", notify.SeverityWarning))
+	case r.Result == "" && !r.Interrupted:
 		a.send(ctx, overdueMessage(r, "restic 백업: 아직 끝나지 않음"))
 	case r.Summary.Snapshot == "":
 		a.send(ctx, backupFailedMessage(r))
 	default:
 		recovered := a.lastBackup.Stale && !r.End.Before(a.lastBackup.Since)
 		a.send(ctx, backupMessage(r, recovered))
+		// The run is read again after a restart. Recording it now would
+		// clear the missing backup that its alert has yet to resolve.
+		if ctx.Err() != nil {
+			return
+		}
 		a.recordBackup(r)
 	}
 }
@@ -84,6 +95,8 @@ func (a *Agent) sendCheckReport(ctx context.Context, r restic.Report) {
 	switch {
 	case !r.HasOutput:
 		a.logSilentRun(r)
+	case r.Interrupted:
+		a.send(ctx, resticProblemMessage(r, "restic check: 재부팅으로 중단", notify.SeverityWarning))
 	case r.Result == "":
 		a.send(ctx, overdueMessage(r, "restic check: 아직 끝나지 않음"))
 	case r.Result == restic.ResultSuccess:
@@ -115,11 +128,16 @@ func (a *Agent) recordBackup(r restic.Report) {
 	a.saveBackup(b)
 }
 
-// checkStale notifies a missing backup once per period without one. A record
-// later than now means the clock was set back; it is not trusted, because it
-// could hide a missing backup, and is measured again from now.
+// checkStale notifies a missing backup once per period without one. It waits
+// while a backup is running or old journal entries are still being read,
+// because either may yet bring a snapshot. A record later than now means the
+// clock was set back; it is not trusted, because it could hide a missing
+// backup, and is measured again from now.
 func (a *Agent) checkStale(ctx context.Context) {
 	if a.backups == nil || a.lastBackup.Stale || ctx.Err() != nil {
+		return
+	}
+	if a.backups.Len() > 0 || a.readingBacklog() {
 		return
 	}
 	now := a.now()
@@ -143,22 +161,33 @@ func (a *Agent) checkStale(ctx context.Context) {
 	a.saveBackup(b)
 }
 
-// loadBackup restores the backup record. Without one, staleness is measured
-// from now, so the first alert comes no earlier than staleAfter.
+// readingBacklog reports whether the agent is still reading entries logged
+// well before now, as after it was stopped for a while.
+func (a *Agent) readingBacklog() bool {
+	now := a.now()
+	return now.Sub(a.lastHandled) < a.tickInterval && now.Sub(a.lastRealtime) > backlogLag
+}
+
+// loadBackup restores the backup record. Without a usable one, staleness is
+// measured from now, so the first alert comes no earlier than staleAfter.
 func (a *Agent) loadBackup() {
 	if a.backups == nil {
 		return
 	}
 	b, err := a.backupStore.LoadBackup()
-	if err != nil {
-		a.logger.Warn("load last restic backup, measuring from now", "err", err)
-		b = state.Backup{}
-	}
-	if b.Since.IsZero() {
+	switch {
+	case errors.Is(err, state.ErrCorrupt):
+		a.logger.Warn("replace corrupt restic backup record, measuring from now", "err", err)
 		a.saveBackup(state.Backup{Since: a.now()})
-		return
+	case err != nil:
+		// The file may be intact and readable again later, so it is kept.
+		a.logger.Error("load last restic backup, measuring from now", "err", err)
+		a.lastBackup = state.Backup{Since: a.now()}
+	case b.Since.IsZero():
+		a.saveBackup(state.Backup{Since: a.now()})
+	default:
+		a.lastBackup = b
 	}
-	a.lastBackup = b
 }
 
 // saveBackup keeps b in memory and on disk. A failing store is logged, because
@@ -259,7 +288,10 @@ func resticFields(r restic.Report) []notify.Field {
 		host = unknownHost
 	}
 	result := r.Result
-	if result == "" {
+	switch {
+	case r.Interrupted:
+		result = "재부팅으로 중단"
+	case result == "":
 		result = "진행 중"
 	}
 	return []notify.Field{

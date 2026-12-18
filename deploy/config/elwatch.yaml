@@ -1,4 +1,5 @@
-# Example elwatch configuration: every kind at its default value.
+# Example elwatch configuration: every kind at its default value. The restic
+# alerts at the end are commented out.
 # Install as /etc/elwatch/elwatch.yaml; see docs/configuration.md.
 # Removing an alert document disables that alert.
 apiVersion: elwatch/v1alpha1
@@ -40,20 +41,25 @@ apiVersion: elwatch/v1alpha1
 kind: UnitFailureAlert
 spec:
   ignore: []
----
-# Notifies every restic backup run, a run still going after maxRunTime, and a
-# missing backup once no snapshot has been saved for staleAfter.
-apiVersion: elwatch/v1alpha1
-kind: ResticBackupAlert
-spec:
-  units:
-    - restic-backup.service
-  comms:
-    - restic
-  staleAfter: 26h
-  maxRunTime: 48h
-# ResticCheckAlert has no default unit. Uncomment it with the name of the
-# unit that runs restic check.
+# The restic alerts are off by default: on a host without restic, the backup
+# alert would report a missing backup staleAfter after the agent first starts.
+# Uncomment them on hosts that run restic, with the names of their units.
+#
+# ResticBackupAlert notifies every restic backup run, a run still going after
+# maxRunTime, and a missing backup once no snapshot has been saved for
+# staleAfter.
+# ---
+# apiVersion: elwatch/v1alpha1
+# kind: ResticBackupAlert
+# spec:
+#   units:
+#     - restic-backup.service
+#   comms:
+#     - restic
+#   staleAfter: 26h
+#   maxRunTime: 48h
+#
+# ResticCheckAlert has no default unit.
 # ---
 # apiVersion: elwatch/v1alpha1
 # kind: ResticCheckAlert
