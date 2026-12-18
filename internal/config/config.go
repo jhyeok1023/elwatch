@@ -17,10 +17,12 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 
 	"go.yaml.in/yaml/v3"
 
+	"github.com/jhyeok1023/elwatch/internal/restic"
 	"github.com/jhyeok1023/elwatch/internal/secupdate"
 	"github.com/jhyeok1023/elwatch/internal/sshlogin"
 	"github.com/jhyeok1023/elwatch/internal/unitfail"
@@ -47,6 +49,8 @@ const (
 	kindSSHLoginAlert       = "SSHLoginAlert"
 	kindSecurityUpdateAlert = "SecurityUpdateAlert"
 	kindUnitFailureAlert    = "UnitFailureAlert"
+	kindResticBackupAlert   = "ResticBackupAlert"
+	kindResticCheckAlert    = "ResticCheckAlert"
 )
 
 const (
@@ -55,6 +59,11 @@ const (
 	defaultStateDir   = "/var/lib/elwatch"
 	maxSecretFileSize = 4 << 10
 	maxConfigFileSize = 64 << 10
+
+	// defaultStaleAfter allows a daily backup timer two hours of delay.
+	defaultStaleAfter = "26h"
+	defaultMaxRunTime = "48h"
+	minResticDuration = time.Hour
 )
 
 // Config is the agent configuration.
@@ -66,10 +75,21 @@ type Config struct {
 	// Heartbeat reports whether a heartbeat is sent to Healthchecks.io.
 	Heartbeat bool
 
-	// SSH, SecUpdate and UnitFail are nil if the feature is disabled.
-	SSH       *sshlogin.Config
-	SecUpdate *secupdate.Config
-	UnitFail  *unitfail.Config
+	// SSH, SecUpdate, UnitFail, ResticBackup and ResticCheck are nil if the
+	// feature is disabled.
+	SSH          *sshlogin.Config
+	SecUpdate    *secupdate.Config
+	UnitFail     *unitfail.Config
+	ResticBackup *ResticBackup
+	ResticCheck  *restic.Config
+}
+
+// ResticBackup configures restic backup alerts.
+type ResticBackup struct {
+	Collector restic.Config
+	// StaleAfter is how long without a new snapshot is notified as a missing
+	// backup.
+	StaleAfter time.Duration
 }
 
 // Enabled returns the kinds of the optional features that are enabled.
@@ -83,6 +103,12 @@ func (c Config) Enabled() []string {
 	}
 	if c.UnitFail != nil {
 		kinds = append(kinds, kindUnitFailureAlert)
+	}
+	if c.ResticBackup != nil {
+		kinds = append(kinds, kindResticBackupAlert)
+	}
+	if c.ResticCheck != nil {
+		kinds = append(kinds, kindResticCheckAlert)
 	}
 	if c.Heartbeat {
 		kinds = append(kinds, kindHeartbeat)
@@ -111,6 +137,18 @@ type unitFailureAlertSpec struct {
 	Ignore []string `yaml:"ignore"`
 }
 
+type resticBackupAlertSpec struct {
+	Units      []string `yaml:"units"`
+	Comms      []string `yaml:"comms"`
+	StaleAfter string   `yaml:"staleAfter"`
+	MaxRunTime string   `yaml:"maxRunTime"`
+}
+
+type resticCheckAlertSpec struct {
+	Units []string `yaml:"units"`
+	Comms []string `yaml:"comms"`
+}
+
 // header holds the fields that select how a document is decoded.
 type header struct {
 	APIVersion string `yaml:"apiVersion"`
@@ -134,6 +172,8 @@ var appliers = map[string]func(*Config, *yaml.Decoder) error{
 	kindSSHLoginAlert:       applySSHLoginAlert,
 	kindSecurityUpdateAlert: applySecurityUpdateAlert,
 	kindUnitFailureAlert:    applyUnitFailureAlert,
+	kindResticBackupAlert:   applyResticBackupAlert,
+	kindResticCheckAlert:    applyResticCheckAlert,
 }
 
 var kindList = strings.Join(slices.Sorted(maps.Keys(appliers)), ", ")
@@ -228,8 +268,16 @@ func parse(data []byte) (Config, error) {
 	if !seen[kindDiscordNotifier] {
 		return Config{}, fmt.Errorf("no %s document", kindDiscordNotifier)
 	}
-	if cfg.SSH == nil && cfg.SecUpdate == nil && cfg.UnitFail == nil {
-		return Config{}, fmt.Errorf("no %s, %s or %s document", kindSSHLoginAlert, kindSecurityUpdateAlert, kindUnitFailureAlert)
+	if cfg.SSH == nil && cfg.SecUpdate == nil && cfg.UnitFail == nil && cfg.ResticBackup == nil && cfg.ResticCheck == nil {
+		return Config{}, fmt.Errorf("no %s, %s, %s, %s or %s document",
+			kindSSHLoginAlert, kindSecurityUpdateAlert, kindUnitFailureAlert, kindResticBackupAlert, kindResticCheckAlert)
+	}
+	if cfg.ResticBackup != nil && cfg.ResticCheck != nil {
+		for _, u := range cfg.ResticCheck.Units {
+			if slices.Contains(cfg.ResticBackup.Collector.Units, u) {
+				return Config{}, fmt.Errorf("%s and %s list the same unit", kindResticBackupAlert, kindResticCheckAlert)
+			}
+		}
 	}
 	return cfg, nil
 }
@@ -370,6 +418,59 @@ func applyUnitFailureAlert(c *Config, dec *yaml.Decoder) error {
 		}
 	}
 	c.UnitFail = &unitfail.Config{Ignore: spec.Ignore}
+	return nil
+}
+
+func applyResticBackupAlert(c *Config, dec *yaml.Decoder) error {
+	cfg := restic.DefaultBackupConfig()
+	spec := resticBackupAlertSpec{Units: cfg.Units, Comms: cfg.Comms, StaleAfter: defaultStaleAfter, MaxRunTime: defaultMaxRunTime}
+	if err := decodeSpec(dec, &spec); err != nil {
+		return err
+	}
+	if err := checkList("units", spec.Units, unitfail.CheckUnitName); err != nil {
+		return err
+	}
+	if err := checkList("comms", spec.Comms, nil); err != nil {
+		return err
+	}
+	staleAfter, err := parseResticDuration("staleAfter", spec.StaleAfter, defaultStaleAfter)
+	if err != nil {
+		return err
+	}
+	if cfg.MaxRunTime, err = parseResticDuration("maxRunTime", spec.MaxRunTime, defaultMaxRunTime); err != nil {
+		return err
+	}
+	cfg.Units, cfg.Comms = spec.Units, spec.Comms
+	c.ResticBackup = &ResticBackup{Collector: cfg, StaleAfter: staleAfter}
+	return nil
+}
+
+// parseResticDuration parses the duration field. The error omits the value,
+// which is external input.
+func parseResticDuration(field, value, example string) (time.Duration, error) {
+	d, err := time.ParseDuration(value)
+	if err != nil || d < minResticDuration {
+		return 0, fmt.Errorf("spec.%s: want a duration of at least %v, such as %s", field, minResticDuration, example)
+	}
+	return d, nil
+}
+
+// applyResticCheckAlert has no default units, because no check unit name is
+// common enough to assume.
+func applyResticCheckAlert(c *Config, dec *yaml.Decoder) error {
+	cfg := restic.DefaultCheckConfig()
+	spec := resticCheckAlertSpec{Units: cfg.Units, Comms: cfg.Comms}
+	if err := decodeSpec(dec, &spec); err != nil {
+		return err
+	}
+	if err := checkList("units", spec.Units, unitfail.CheckUnitName); err != nil {
+		return err
+	}
+	if err := checkList("comms", spec.Comms, nil); err != nil {
+		return err
+	}
+	cfg.Units, cfg.Comms = spec.Units, spec.Comms
+	c.ResticCheck = &cfg
 	return nil
 }
 

@@ -21,7 +21,7 @@ ELWatch는 YAML 설정 파일로 동작을 정합니다. 환경변수(`ELWATCH_*
 
 ## 전체 예시
 
-`deploy/config/elwatch.yaml`과 같은 내용이며, 모든 kind를 기본값으로 적은 것입니다.
+모든 kind를 기본값으로 적은 것입니다. `deploy/config/elwatch.yaml`과 같은 내용이지만, 기준 설정에서는 `ResticBackupAlert`가 주석으로 들어 있습니다.
 
 ```yaml
 apiVersion: elwatch/v1alpha1
@@ -59,7 +59,19 @@ apiVersion: elwatch/v1alpha1
 kind: UnitFailureAlert
 spec:
   ignore: []
+---
+apiVersion: elwatch/v1alpha1
+kind: ResticBackupAlert
+spec:
+  units:
+    - restic-backup.service
+  comms:
+    - restic
+  staleAfter: 26h
+  maxRunTime: 48h
 ```
+
+기준 설정은 restic 알림을 켜지 않습니다. restic이 없는 호스트에서 `ResticBackupAlert`를 켜 두면 에이전트를 처음 시작하고 `staleAfter`가 지난 뒤 백업 누락을 알리기 때문입니다. restic을 쓰는 호스트에서는 `deploy/config/elwatch.yaml` 끝의 주석을 풀고 유닛 이름을 맞춥니다. `ResticCheckAlert`는 기본 유닛이 없어 위 예시에 넣지 않았습니다.
 
 필요한 것만 남긴 최소 예시입니다. `spec`을 생략하거나 `{}`로 두면 기본값으로 켭니다.
 
@@ -120,12 +132,56 @@ spec:
 |---|---|---|
 | `ignore` | `[]` | 알리지 않을 유닛 이름입니다. 완전 일치이며 템플릿 인스턴스는 각각 적습니다. |
 
+### ResticBackupAlert
+
+| 필드 | 기본값 | 설명 |
+|---|---|---|
+| `units` | `[restic-backup.service]` | restic 백업을 실행하는 systemd 유닛입니다. 템플릿(`name@.service`)이 아닌 실제 유닛 이름이어야 합니다. |
+| `comms` | `[restic]` | restic 출력으로 인정할 프로세스 이름(`_COMM`)입니다. 같은 유닛의 다른 프로세스(`ExecStartPre`의 `systemctl` 등) 출력은 무시합니다. |
+| `staleAfter` | `26h` | 이 시간 동안 새 스냅샷이 없으면 백업 누락을 알립니다. Go duration 형식(`26h`, `50h30m`)이며 `1h` 이상이어야 합니다. |
+| `maxRunTime` | `48h` | 첫 restic 출력 뒤 이 시간이 지나도 끝나지 않으면 `아직 끝나지 않음`을 한 번 알립니다. 가장 오래 걸리는 백업보다 길게 잡습니다. 형식과 하한은 `staleAfter`와 같습니다. |
+
+알림 종류입니다. restic이 출력한 내용만으로 판단합니다.
+
+- 스냅샷이 저장되면 스냅샷 ID, 파일·디렉터리 수, 추가 용량, 소요 시간을 알립니다. 유닛이 실패로 끝났어도(예: `ExecStartPost` 실패) 스냅샷이 있으면 완료로 알리고, 유닛 결과는 `결과` 필드에 나옵니다.
+- 읽지 못한 파일이 있어 restic이 종료 코드 3으로 끝나면 스냅샷 정보와 읽지 못한 파일을 경고로 알립니다. 스냅샷이 저장되었으므로 백업 누락 판단에서는 성공으로 셉니다.
+- 스냅샷 없이 끝나면 `restic 백업 실패`로 알리고, restic의 에러 출력을 함께 보냅니다. 스냅샷 줄 뒤에 `Fatal:` 줄이 오면 그 스냅샷은 인정하지 않습니다. restic은 치명적인 에러 뒤에 끝나므로, 그 앞의 스냅샷 줄은 restic이 에러 메시지에 옮긴 파일 이름 같은 텍스트일 수 있기 때문입니다.
+- `maxRunTime`이 지나도 끝나지 않으면 `restic 백업: 아직 끝나지 않음`을 한 번 알립니다. 그 뒤에 끝나면 결과를 다시 알립니다.
+- 백업 도중 호스트가 재부팅되면, 새 부팅의 journal 엔트리를 읽을 때 `restic 백업: 재부팅으로 중단`을 경고로 알립니다. systemd가 이 실행의 종료 메시지를 남기지 못하기 때문입니다.
+- `staleAfter` 동안 새 스냅샷이 없으면 `restic 백업 누락`을 한 번 알리고, 다음 백업은 `(누락 해소)`를 붙여 알립니다. 백업이 실행 중이거나 에이전트가 밀린 journal을 읽는 동안에는 판단을 미룹니다.
+
+restic 출력이 없는 실행은 알리지 않고 에이전트 로그에만 남깁니다. `ExecStartPre`에서 실패해 restic이 실행되지 않은 경우입니다. 에이전트가 백업 도중에 시작되어도 restic은 요약을 끝에 출력하므로 결과를 알립니다.
+
+`ExecStartPre`와 `ExecStartPost`의 실패는 `UnitFailureAlert`가 유닛 실패로 알리므로, `UnitFailureAlert`를 켜 두고 restic 유닛을 `UnitFailureAlert.spec.ignore`에 넣지 마십시오. 넣거나 `UnitFailureAlert`를 끄면 `ExecStartPre` 실패는 `staleAfter` 뒤의 누락 알림으로만 알게 됩니다. 그 대신 유닛이 실패로 끝난 실행은 알림이 두 건 갑니다. restic 알림(`restic 백업 실패`, 종료 코드 3이면 `일부 파일 읽기 실패`)과 `UnitFailureAlert`의 유닛 실패 알림입니다. `Type=oneshot` 유닛에서 `ExecStartPost`는 `ExecStart`가 성공해야 실행되므로, `SuccessExitStatus=3`이 없으면 restic이 종료 코드 3으로 끝날 때 `ExecStartPost`도 실행되지 않습니다. 호스트 유닛 설정을 확인하십시오.
+
+restic 출력은 root(`_UID` 0)가 stdout/stderr로 남긴 것만 인정합니다. 유닛을 `User=`로 다른 사용자로 실행하면, 출력 줄마다 `possible spoofed restic log` 경고 로그가 남고 스냅샷이 기록되지 않습니다. 백업이 정상이어도 `staleAfter` 뒤에 백업 누락 알림이 갑니다.
+
+알림은 restic을 옵션 없이 텍스트 출력으로 실행한다고 전제합니다. 다음 경우에는 알림이 맞지 않습니다.
+
+- `-q`: 출력이 없어 실행을 알리지 않고, `staleAfter` 뒤에 백업 누락을 알립니다.
+- `--skip-if-unchanged`: 변경이 없어 스냅샷을 만들지 않은 실행을 `스냅샷 확인 안 됨`으로 알리고, 스냅샷이 기록되지 않아 백업 누락도 알립니다.
+- `-v`: 추가로 출력되는 줄이 완료 알림 본문에 붙습니다.
+- 래퍼 스크립트로 실행: journal의 `_COMM`이 스크립트 이름이 되므로 `comms`에 그 이름을 적어야 합니다.
+
+실행이 끝났는지는 systemd가 남기는 유닛 종료 메시지로 판단합니다. restic은 터미널이 아니면 백업 중에 진행 상황을 출력하지 않으므로, 실행 중인 백업은 끝나거나 `maxRunTime`이 지나거나 재부팅으로 중단될 때까지 journal cursor 저장을 미룹니다. `maxRunTime`은 에이전트가 첫 출력을 받은 뒤의 시간과 journal 시각으로 잰 시간 중 긴 쪽으로 판단하므로, 에이전트가 재시작해 같은 실행을 다시 읽어도 처음부터 다시 재지 않습니다. journald는 restic 출력과 종료 메시지를 따로 받아 순서가 바뀔 수 있으므로, 종료 메시지를 받은 뒤 10초 기다렸다가 알립니다.
+
+마지막 스냅샷 기록은 `stateDir`의 `restic-backup` 파일에 저장합니다. 기록이 없거나 손상되었으면 에이전트가 시작한 시각부터 잽니다. 파일을 읽지 못하면 파일은 그대로 두고 이번 실행 동안만 시작 시각부터 잽니다. 그 뒤 다시 읽은 journal에서 이전 스냅샷이 나오면 그 스냅샷을 기록합니다.
+
+### ResticCheckAlert
+
+| 필드 | 기본값 | 설명 |
+|---|---|---|
+| `units` | 없음 (필수) | `restic check`를 실행하는 systemd 유닛입니다. `ResticBackupAlert`의 `units`와 겹칠 수 없습니다. |
+| `comms` | `[restic]` | restic 출력으로 인정할 프로세스 이름(`_COMM`)입니다. |
+
+check 유닛이 실패하면 restic의 에러 출력과 함께 알립니다. 성공하거나 restic 출력이 없으면 알리지 않고 에이전트 로그에만 남깁니다. 첫 출력 뒤 48시간이 지나도 끝나지 않으면 `restic check: 아직 끝나지 않음`을, 재부팅으로 중단되면 `restic check: 재부팅으로 중단`을 한 번 알립니다.
+
 ## 기능 켜고 끄기
 
 - `DiscordNotifier`는 필수입니다. 없으면 에러입니다.
 - `Agent`는 기능이 아니므로 문서가 없으면 기본값을 씁니다.
-- `Heartbeat`, `SSHLoginAlert`, `SecurityUpdateAlert`, `UnitFailureAlert`는 문서가 있어야 켜집니다. 문서를 지우면 꺼집니다. 기능을 끄려고 `units`, `comms`, `exes`를 빈 리스트로 적으면 에러이므로 문서를 지워 주십시오.
-- 알림 kind(`SSHLoginAlert`, `SecurityUpdateAlert`, `UnitFailureAlert`)가 하나도 없으면 감시할 것이 없으므로 에러입니다.
+- `Heartbeat`, `SSHLoginAlert`, `SecurityUpdateAlert`, `UnitFailureAlert`, `ResticBackupAlert`, `ResticCheckAlert`는 문서가 있어야 켜집니다. 문서를 지우면 꺼집니다. 기능을 끄려고 `units`, `comms`, `exes`를 빈 리스트로 적으면 에러이므로 문서를 지워 주십시오.
+- 알림 kind(`SSHLoginAlert`, `SecurityUpdateAlert`, `UnitFailureAlert`, `ResticBackupAlert`, `ResticCheckAlert`)가 하나도 없으면 감시할 것이 없으므로 에러입니다.
 - `Heartbeat` 문서를 지우면 quadlet의 heartbeat `Secret=` 줄도 지울 수 있습니다.
 
 ## secret 파일
@@ -150,6 +206,7 @@ podman secret 이름을 바꾸면 `Secret=` 줄의 첫 값만 바꿉니다. `tar
 - `units`, `comms`, `exes`는 빈 리스트일 수 없고, 항목은 비어 있지 않아야 하며 제어 문자를 포함할 수 없습니다.
 - 경로(`journalDir`, `stateDir`, `exes` 항목)는 절대 경로이고 제어 문자를 포함할 수 없습니다.
 - `ignore` 항목은 올바른 systemd 유닛 이름이어야 합니다.
+- `staleAfter`와 `maxRunTime`은 `1h` 이상의 Go duration이어야 합니다.
 - 에러에는 필드 이름, 줄 번호, 허용되는 값이 나옵니다. 잘못 붙여 넣은 비밀 값이 로그에 남지 않도록 입력한 값과 키 이름은 나오지 않습니다.
 
 ## 명령
@@ -159,7 +216,7 @@ elwatch [run] [-f FILE]          에이전트 실행 (기본 -f /etc/elwatch/elw
 elwatch validate [-f FILE]       설정 검증
 ```
 
-모든 kind를 기본값으로 적은 기준 설정은 `deploy/config/elwatch.yaml`입니다.
+모든 kind를 기본값으로 적은 기준 설정은 `deploy/config/elwatch.yaml`입니다. restic 알림은 주석으로 들어 있습니다.
 
 알 수 없는 명령은 사용법을 출력하고 종료 코드 2로 끝납니다.
 

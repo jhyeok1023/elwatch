@@ -11,6 +11,7 @@ import (
 
 	"github.com/jhyeok1023/elwatch/internal/journal"
 	"github.com/jhyeok1023/elwatch/internal/notify"
+	"github.com/jhyeok1023/elwatch/internal/restic"
 	"github.com/jhyeok1023/elwatch/internal/secupdate"
 	"github.com/jhyeok1023/elwatch/internal/sshlogin"
 	"github.com/jhyeok1023/elwatch/internal/state"
@@ -65,8 +66,9 @@ type NoticeStore interface {
 // Option configures an Agent.
 type Option func(*Agent)
 
-// WithTickInterval sets how often finished dnf runs are collected while no
-// journal entries arrive. The default is 5 seconds.
+// WithTickInterval sets how often finished dnf and restic runs are collected,
+// and a missing backup is checked for, while no journal entries arrive. The
+// default is 5 seconds.
 func WithTickInterval(d time.Duration) Option {
 	return func(a *Agent) { a.tickInterval = d }
 }
@@ -83,16 +85,19 @@ func WithSleep(sleep func(ctx context.Context, d time.Duration) error) Option {
 }
 
 // Agent reads journal entries and sends a notification for each SSH login,
-// each systemd unit failure and each finished security update report. A unit
-// that fails again within unitFailureInterval of its last notified failure is
-// not notified again. A report that lists the same packages as the last
-// delivered one is skipped until a weekly reminder is due.
+// each systemd unit failure, each finished security update report, each
+// restic backup and each restic check that does not succeed. A unit that
+// fails again within unitFailureInterval of its last notified failure is not
+// notified again. A report that lists the same packages as the last delivered
+// one is skipped until a weekly reminder is due. A missing restic backup is
+// notified once per period without a snapshot.
 //
 // Delivery is at-least-once. The cursor is saved only after an entry has been
-// processed and no dnf run is buffered, because a buffered run would be lost
-// if the agent restarted from a later cursor. While a run is buffered the
-// cursor stays behind, so a restart re-reads entries that were already
-// notified and may send duplicate notifications.
+// processed and no dnf or restic run is buffered, because a buffered run would
+// be lost if the agent restarted from a later cursor. While a run is buffered
+// the cursor stays behind, so a restart re-reads entries that were already
+// notified and may send duplicate notifications. A restic backup can stay
+// buffered for as long as it runs.
 //
 // A notification that cannot be delivered is retried until it succeeds or the
 // agent stops, and holds back both the cursor and all later notifications.
@@ -111,6 +116,20 @@ type Agent struct {
 	now          func() time.Time
 	sleep        func(ctx context.Context, d time.Duration) error
 	heartbeat    Heartbeat
+
+	// backups and checks collect restic runs; nil turns the alert off.
+	backups     *restic.Collector
+	checks      *restic.Collector
+	backupStore BackupStore
+	staleAfter  time.Duration
+
+	// lastBackup is the newest restic backup, or when watching began.
+	lastBackup state.Backup
+
+	// lastHandled is when the agent last finished handling an entry, and
+	// lastRealtime that entry's journal time.
+	lastHandled  time.Time
+	lastRealtime time.Time
 
 	// lastHeartbeat is the time of the last heartbeat attempt, whether it
 	// succeeded or not.
@@ -162,6 +181,7 @@ type nextResult struct {
 // returns only after the goroutine reading the source has exited.
 func (a *Agent) Run(ctx context.Context) error {
 	a.loadNotice()
+	a.loadBackup()
 
 	ctx, cancel := context.WithCancel(ctx)
 	results := make(chan nextResult)
@@ -199,6 +219,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			if ctx.Err() == nil {
 				a.saveCursor()
 			}
+			a.checkStale(ctx)
 			a.tickHeartbeat(ctx)
 		}
 	}
@@ -219,9 +240,12 @@ func (a *Agent) read(ctx context.Context, out chan<- nextResult) {
 }
 
 func (a *Agent) handle(ctx context.Context, e journal.Entry) {
+	defer func() { a.lastHandled, a.lastRealtime = a.now(), e.Realtime }()
 	a.handleSSH(ctx, e)
 	a.handleUnitFailure(ctx, e)
 	a.addUpdate(e)
+	a.addRestic(a.backups, e)
+	a.addRestic(a.checks, e)
 	a.flush(ctx)
 	if ctx.Err() != nil {
 		return
@@ -295,10 +319,16 @@ func (a *Agent) recordFailure(ev unitfail.Event) {
 	a.failedUnits[ev.Unit] = ev.Time
 }
 
-// extendIdle counts d as blocked time of the update collector, if enabled.
+// extendIdle counts d as blocked time of the enabled collectors.
 func (a *Agent) extendIdle(d time.Duration) {
 	if a.updates != nil {
 		a.updates.ExtendIdle(d)
+	}
+	if a.backups != nil {
+		a.backups.ExtendIdle(d)
+	}
+	if a.checks != nil {
+		a.checks.ExtendIdle(d)
 	}
 }
 
@@ -316,12 +346,12 @@ func (a *Agent) addUpdate(e journal.Entry) {
 }
 
 func (a *Agent) flush(ctx context.Context) {
-	if a.updates == nil {
-		return
+	if a.updates != nil {
+		for _, r := range a.updates.Ready(a.now()) {
+			a.sendReport(ctx, r)
+		}
 	}
-	for _, r := range a.updates.Ready(a.now()) {
-		a.sendReport(ctx, r)
-	}
+	a.flushRestic(ctx)
 }
 
 func (a *Agent) sendReport(ctx context.Context, r secupdate.Report) {
@@ -380,10 +410,11 @@ func (a *Agent) recordNotice(n state.Notice) {
 	}
 }
 
-// saveCursor saves the unsaved cursor unless a dnf run is buffered. Failures are logged because the agent
-// can keep running; the cost is a replay after a restart.
+// saveCursor saves the unsaved cursor unless a run is buffered. Failures are
+// logged because the agent can keep running; the cost is a replay after a
+// restart.
 func (a *Agent) saveCursor() {
-	if a.unsaved == "" || (a.updates != nil && a.updates.Len() > 0) {
+	if a.unsaved == "" || a.buffered() {
 		return
 	}
 	if err := a.store.Save(a.unsaved); err != nil {
@@ -391,6 +422,13 @@ func (a *Agent) saveCursor() {
 		return
 	}
 	a.unsaved = ""
+}
+
+// buffered reports whether any collector holds a run that has not ended.
+func (a *Agent) buffered() bool {
+	return (a.updates != nil && a.updates.Len() > 0) ||
+		(a.backups != nil && a.backups.Len() > 0) ||
+		(a.checks != nil && a.checks.Len() > 0)
 }
 
 func sleepContext(ctx context.Context, d time.Duration) error {

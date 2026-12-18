@@ -1,6 +1,7 @@
 // Command elwatch watches the host systemd journal for SSH logins, systemd
-// unit failures and dnf-automatic security update reports and sends them to
-// Discord. It can also send a heartbeat to Healthchecks.io.
+// unit failures, dnf-automatic security update reports and restic backup and
+// check runs and sends them to Discord. It can also send a heartbeat to
+// Healthchecks.io.
 //
 // Usage:
 //
@@ -29,6 +30,7 @@ import (
 	"github.com/jhyeok1023/elwatch/internal/heartbeat"
 	"github.com/jhyeok1023/elwatch/internal/journal"
 	"github.com/jhyeok1023/elwatch/internal/notify/discord"
+	"github.com/jhyeok1023/elwatch/internal/restic"
 	"github.com/jhyeok1023/elwatch/internal/secupdate"
 	"github.com/jhyeok1023/elwatch/internal/sshlogin"
 	"github.com/jhyeok1023/elwatch/internal/state"
@@ -147,6 +149,20 @@ func run(path string, stderr io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("open state: %w", err)
 	}
+	if cfg.ResticBackup != nil {
+		backups, err := restic.NewCollector(cfg.ResticBackup.Collector)
+		if err != nil {
+			return fmt.Errorf("create restic backup collector: %w", err)
+		}
+		opts = append(opts, agent.WithResticBackup(backups, store, cfg.ResticBackup.StaleAfter))
+	}
+	if cfg.ResticCheck != nil {
+		checks, err := restic.NewCollector(*cfg.ResticCheck)
+		if err != nil {
+			return fmt.Errorf("create restic check collector: %w", err)
+		}
+		opts = append(opts, agent.WithResticCheck(checks))
+	}
 	cursor, err := store.Load()
 	switch {
 	case errors.Is(err, state.ErrCorrupt):
@@ -205,7 +221,13 @@ func journalUnits(cfg config.Config) []string {
 	if cfg.SecUpdate != nil {
 		units = append(units, cfg.SecUpdate.Units...)
 	}
-	if cfg.SecUpdate != nil || cfg.UnitFail != nil {
+	if cfg.ResticBackup != nil {
+		units = append(units, cfg.ResticBackup.Collector.Units...)
+	}
+	if cfg.ResticCheck != nil {
+		units = append(units, cfg.ResticCheck.Units...)
+	}
+	if cfg.SecUpdate != nil || cfg.UnitFail != nil || cfg.ResticBackup != nil || cfg.ResticCheck != nil {
 		units = append(units, secupdate.ManagerScope)
 	}
 	slices.Sort(units)
