@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -12,10 +13,6 @@ import (
 	"github.com/jhyeok1023/elwatch/internal/restic"
 	"github.com/jhyeok1023/elwatch/internal/state"
 )
-
-// backlogLag is how far behind now the journal time of the last handled
-// entry may be before the agent counts itself as still reading old entries.
-const backlogLag = time.Minute
 
 // BackupStore persists the newest restic backup, so that a missing backup is
 // noticed across restarts.
@@ -31,6 +28,14 @@ func WithResticBackup(c *restic.Collector, store BackupStore, staleAfter time.Du
 	return func(a *Agent) {
 		a.backups, a.backupStore, a.staleAfter = c, store, staleAfter
 	}
+}
+
+// WithUnresumedJournal tells the agent that reading did not resume from a saved
+// cursor, so the journal of the time before it is lost. Restic backup alerts
+// then measure the time since the last snapshot from the start of the agent,
+// instead of reporting a missing backup that was never watched for.
+func WithUnresumedJournal() Option {
+	return func(a *Agent) { a.unresumed = true }
 }
 
 // WithResticCheck enables alerts for restic check runs collected by c that do
@@ -67,13 +72,15 @@ func (a *Agent) flushRestic(ctx context.Context) {
 
 // sendBackupReport notifies r. Only what restic printed decides the alert: a
 // run that saved a snapshot counts as a backup even if its unit then failed,
-// because the snapshot can be restored. The unit's own failure, such as one of
+// because the snapshot can be restored. An interrupted run never counts: its
+// snapshot line cannot be told from quoted text without the end of the run.
+// The unit's own failure, such as one of
 // an ExecStartPre or ExecStartPost command, is left to UnitFailureAlert.
 func (a *Agent) sendBackupReport(ctx context.Context, r restic.Report) {
 	switch {
 	case !r.HasOutput:
 		a.logSilentRun(r)
-	case r.Interrupted && r.Summary.Snapshot == "":
+	case r.Interrupted:
 		a.send(ctx, resticProblemMessage(r, "restic 백업: 재부팅으로 중단", notify.SeverityWarning))
 	case r.Result == "" && !r.Interrupted:
 		a.send(ctx, overdueMessage(r, "restic 백업: 아직 끝나지 않음"))
@@ -128,16 +135,17 @@ func (a *Agent) recordBackup(r restic.Report) {
 	a.saveBackup(b)
 }
 
-// checkStale notifies a missing backup once per period without one. It waits
-// while a backup is running or old journal entries are still being read,
-// because either may yet bring a snapshot. A record later than now means the
+// checkStale notifies a missing backup once per period without one, even
+// while a backup run is in progress, because a hung run must not delay the
+// alert. It waits until the journal has been read to its end once, because an
+// older entry not read yet may bring a snapshot. A record later than now means the
 // clock was set back; it is not trusted, because it could hide a missing
 // backup, and is measured again from now.
 func (a *Agent) checkStale(ctx context.Context) {
 	if a.backups == nil || a.lastBackup.Stale || ctx.Err() != nil {
 		return
 	}
-	if a.backups.Len() > 0 || a.readingBacklog() {
+	if !a.caughtUp {
 		return
 	}
 	now := a.now()
@@ -161,13 +169,6 @@ func (a *Agent) checkStale(ctx context.Context) {
 	a.saveBackup(b)
 }
 
-// readingBacklog reports whether the agent is still reading entries logged
-// well before now, as after it was stopped for a while.
-func (a *Agent) readingBacklog() bool {
-	now := a.now()
-	return now.Sub(a.lastHandled) < a.tickInterval && now.Sub(a.lastRealtime) > backlogLag
-}
-
 // loadBackup restores the backup record. Without a usable one, staleness is
 // measured from now, so the first alert comes no earlier than staleAfter.
 func (a *Agent) loadBackup() {
@@ -185,6 +186,10 @@ func (a *Agent) loadBackup() {
 		a.lastBackup = state.Backup{Since: a.now()}
 	case b.Since.IsZero():
 		a.saveBackup(state.Backup{Since: a.now()})
+	case a.unresumed:
+		a.logger.Info("journal not resumed, measuring last restic backup from now")
+		b.Since, b.Stale = a.now(), false
+		a.saveBackup(b)
 	default:
 		a.lastBackup = b
 	}
@@ -301,17 +306,19 @@ func resticFields(r restic.Report) []notify.Field {
 	}
 }
 
-// issuesBody joins the issue lines of r. URL credentials are removed because
-// restic errors can quote a repository location.
+// issuesBody joins the issue lines of r, with a marker for the omitted lines
+// between its head and tail. URL credentials are removed because restic
+// errors can quote a repository location.
 func issuesBody(r restic.Report) string {
 	if len(r.Issues) == 0 {
 		return ""
 	}
-	body := urlUserinfoRE.ReplaceAllString(strings.Join(r.Issues, "\n"), "://***@")
+	lines := slices.Clone(r.Issues)
 	if r.OmittedIssues > 0 {
-		body += fmt.Sprintf("\n… 외 %d줄", r.OmittedIssues)
+		lines = append(lines, fmt.Sprintf("… 외 %d줄", r.OmittedIssues))
 	}
-	return body
+	lines = append(lines, r.TailIssues...)
+	return urlUserinfoRE.ReplaceAllString(strings.Join(lines, "\n"), "://***@")
 }
 
 func formatCounts(c restic.Counts) string {

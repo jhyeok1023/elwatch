@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"syscall"
 	"time"
 	"unicode"
@@ -24,6 +25,9 @@ var ErrInvalidCursor = errors.New("journal: invalid cursor")
 // A Reader is not safe for concurrent use.
 type Reader struct {
 	j *sdjournal.Journal
+
+	caughtUp     chan struct{}
+	caughtUpOnce sync.Once
 }
 
 // Open opens the journal files under dir and restricts the returned entries to
@@ -62,7 +66,7 @@ func Open(dir string, units []string) (*Reader, error) {
 		j.Close()
 		return nil, fmt.Errorf("journal: no readable journal files in %q", dir)
 	}
-	return &Reader{j: j}, nil
+	return &Reader{j: j, caughtUp: make(chan struct{})}, nil
 }
 
 func validateUnit(u string) error {
@@ -162,11 +166,16 @@ func (r *Reader) Next(ctx context.Context) (Entry, error) {
 		if n > 0 {
 			return r.entry()
 		}
+		r.caughtUpOnce.Do(func() { close(r.caughtUp) })
 		if rc := r.j.Wait(waitInterval); rc < 0 {
 			return Entry{}, fmt.Errorf("journal: wait: %w", syscall.Errno(-rc))
 		}
 	}
 }
+
+// CaughtUp returns a channel that is closed the first time Next finds no
+// entry left and is about to wait for new ones.
+func (r *Reader) CaughtUp() <-chan struct{} { return r.caughtUp }
 
 func (r *Reader) entry() (Entry, error) {
 	e, err := r.j.GetEntry()

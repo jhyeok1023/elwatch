@@ -269,3 +269,44 @@ func TestHeartbeatNothingAfterShutdown(t *testing.T) {
 		}
 	})
 }
+
+func TestHeartbeatFailAfterConsecutiveDrops(t *testing.T) {
+	var entries []journal.Entry
+	for _, c := range []string{"c1", "c2", "c3"} {
+		entries = append(entries, sshEntry(c, "Accepted publickey for alice from 192.0.2.7 port 1 ssh2"))
+	}
+	synctest.Test(t, func(t *testing.T) {
+		h, hb := newHeartbeatHarness(t, entries)
+		h.agent.notifier = notifierFunc(func(context.Context, notify.Message) error {
+			return &discord.StatusError{StatusCode: 400}
+		})
+		stop := h.start(t)
+		time.Sleep(10 * time.Minute)
+		synctest.Wait()
+
+		got := hb.Beats()
+		if len(got) == 0 || count(got, "ping") != 0 {
+			t.Fatalf("kinds = %v, want fails only", kinds(got))
+		}
+		checkSpacing(t, got)
+		stop()
+	})
+}
+
+func TestHeartbeatSingleDropSendsNoFail(t *testing.T) {
+	entries := []journal.Entry{sshEntry("c1", "Accepted publickey for alice from 192.0.2.7 port 1 ssh2")}
+	synctest.Test(t, func(t *testing.T) {
+		h, hb := newHeartbeatHarness(t, entries)
+		h.agent.notifier = notifierFunc(func(context.Context, notify.Message) error {
+			return &discord.StatusError{StatusCode: 400}
+		})
+		stop := h.start(t)
+		time.Sleep(5 * time.Minute)
+		synctest.Wait()
+
+		if got := hb.Beats(); count(got, "fail") != 0 || count(got, "ping") == 0 {
+			t.Errorf("kinds = %v, want pings only", kinds(got))
+		}
+		stop()
+	})
+}

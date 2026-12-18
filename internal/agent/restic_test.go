@@ -441,16 +441,71 @@ func TestResticSpoofedOutputLogged(t *testing.T) {
 	}
 }
 
-func TestResticStaleWaitsForRunningBackup(t *testing.T) {
+func TestResticStaleNotifiedDuringRunningBackup(t *testing.T) {
 	initial := state.Backup{Since: time.Now().Add(-27 * time.Hour), Snapshot: "50dd7c39"}
 	entries := []journal.Entry{resticOutput("b0", backupUnit, "using parent snapshot 50dd7c39", time.Now())}
 	h := newResticHarness(t, entries, initial, WithTickInterval(time.Millisecond))
+	h.run(t, func() bool { return h.backups.Get().Stale })
+
+	if msgs := h.resticMessages(); len(msgs) != 1 || msgs[0].Title != "restic 백업 누락" {
+		t.Errorf("messages = %+v, want one missing backup alert", msgs)
+	}
+}
+
+// gatedSource reports catching up only when the test closes caughtUp.
+type gatedSource struct {
+	*fakeSource
+	caughtUp chan struct{}
+}
+
+func (s *gatedSource) CaughtUp() <-chan struct{} { return s.caughtUp }
+
+func TestResticStaleWaitsForCatchUp(t *testing.T) {
+	initial := state.Backup{Since: time.Now().Add(-27 * time.Hour), Snapshot: "50dd7c39"}
+	h := newResticHarness(t, nil, initial, WithTickInterval(time.Millisecond))
+	src := &gatedSource{fakeSource: h.src, caughtUp: make(chan struct{})}
+	h.agent.source = src
+
+	released := false
 	h.run(t, func() bool {
-		time.Sleep(20 * time.Millisecond)
-		return true
+		if !released {
+			time.Sleep(20 * time.Millisecond)
+			if msgs := h.notifier.Messages(); len(msgs) != 0 {
+				t.Errorf("messages = %+v before catching up, want none", msgs)
+			}
+			close(src.caughtUp)
+			released = true
+		}
+		return h.backups.Get().Stale
 	})
+	if msgs := h.resticMessages(); len(msgs) != 1 {
+		t.Errorf("messages = %+v after catching up, want one", msgs)
+	}
+}
+
+func TestResticUnresumedJournalMeasuresFromNow(t *testing.T) {
+	before := time.Now()
+	initial := state.Backup{Since: before.Add(-30 * time.Hour), Snapshot: "50dd7c39", Host: "odyssey", Stale: true}
+	h := newResticHarness(t, nil, initial, WithTickInterval(time.Millisecond), WithUnresumedJournal())
+	h.run(t, func() bool { return h.backups.Get() != initial })
+
+	b := h.backups.Get()
+	if b.Since.Before(before) || b.Stale || b.Snapshot != "50dd7c39" || b.Host != "odyssey" {
+		t.Errorf("backup = %+v, want snapshot and host kept and measured from now", b)
+	}
+	time.Sleep(20 * time.Millisecond)
 	if msgs := h.notifier.Messages(); len(msgs) != 0 {
-		t.Errorf("messages = %+v, want none while the backup runs", msgs)
+		t.Errorf("messages = %+v, want none", msgs)
+	}
+}
+
+func TestResticResumedJournalKeepsRecord(t *testing.T) {
+	initial := state.Backup{Since: time.Now().Add(-30 * time.Hour), Snapshot: "50dd7c39"}
+	h := newResticHarness(t, nil, initial, WithTickInterval(time.Millisecond))
+	h.run(t, func() bool { return h.backups.Get().Stale })
+
+	if b := h.backups.Get(); !b.Since.Equal(initial.Since) {
+		t.Errorf("backup = %+v, want Since unchanged", b)
 	}
 }
 
@@ -516,6 +571,24 @@ func TestResticRunInterruptedByReboot(t *testing.T) {
 	m := h.resticMessages()[0]
 	if m.Title != "restic 백업: 재부팅으로 중단" || m.Severity != notify.SeverityWarning || fieldMap(m)["결과"] != "재부팅으로 중단" {
 		t.Errorf("message = %+v", m)
+	}
+}
+
+func TestResticInterruptedRunWithSnapshotNotRecorded(t *testing.T) {
+	out := resticOutput("b0", backupUnit, "snapshot 50dd7c39 saved", t0)
+	out.Fields["_BOOT_ID"] = "1111"
+	booted := sshEntry("s0", "Accepted publickey for alice from 192.0.2.1 port 50000 ssh2: ED25519 SHA256:abc")
+	booted.Realtime = t0.Add(time.Hour)
+	booted.Fields["_BOOT_ID"] = "2222"
+	initial := state.Backup{Since: time.Now()}
+	h := newResticHarness(t, []journal.Entry{out, booted}, initial)
+	h.run(t, func() bool { return len(h.resticMessages()) == 1 })
+
+	if m := h.resticMessages()[0]; m.Title != "restic 백업: 재부팅으로 중단" {
+		t.Errorf("title = %q, want the interruption", m.Title)
+	}
+	if got := h.backups.Get(); got != initial {
+		t.Errorf("backup = %+v, want %+v unchanged", got, initial)
 	}
 }
 

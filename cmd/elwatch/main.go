@@ -185,6 +185,9 @@ func run(path string, stderr io.Writer) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 
+	if !resumed {
+		opts = append(opts, agent.WithUnresumedJournal())
+	}
 	logger.Info("elwatch started", "journal_dir", cfg.JournalDir, "features", cfg.Enabled(), "resumed", resumed)
 	a := agent.New(sshParser, collector, unitParser, reader, store, store, notifier, logger, opts...)
 	if err := a.Run(ctx); err != nil {

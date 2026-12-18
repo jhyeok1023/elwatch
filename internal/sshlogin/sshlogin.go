@@ -35,6 +35,8 @@ var userRE = regexp.MustCompile(`\A[A-Za-z0-9._-]{1,31}\$?\z`)
 
 var fingerprintRE = regexp.MustCompile(`\ASHA256:[A-Za-z0-9+/]{43}\z`)
 
+var signatureCountRE = regexp.MustCompile(`\Asignature count = [0-9]{1,10}\z`)
+
 var allowedKeyTypes = []string{
 	"RSA",
 	"ECDSA",
@@ -165,6 +167,12 @@ func keyFingerprint(info string) string {
 	}
 	keyType, fp := parts[0], parts[1]
 	baseType, isCert := strings.CutSuffix(keyType, "-CERT")
+	if !isCert && strings.HasSuffix(baseType, "-SK") && len(parts) == 3 && signatureCountRE.MatchString(parts[2]) {
+		// sshd appends the counter of a security key to the fingerprint.
+		if trimmed, ok := strings.CutSuffix(fp, ","); ok {
+			fp, parts = trimmed, parts[:2]
+		}
+	}
 	if !slices.Contains(allowedKeyTypes, baseType) || !fingerprintRE.MatchString(fp) {
 		return ""
 	}

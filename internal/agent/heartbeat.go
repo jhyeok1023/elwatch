@@ -32,15 +32,21 @@ func (a *Agent) heartbeatDue() bool {
 	return a.now().Sub(a.lastHeartbeat) >= heartbeatInterval
 }
 
-// tickHeartbeat sends a ping when one is due. The time spent counts as
-// blocked time of the update collector, as in send.
+// tickHeartbeat sends a ping when one is due, or a failure signal while
+// droppedFailureAfter or more notifications in a row were dropped, so that the
+// check does not return to up. The time spent counts as blocked time of the
+// update collector, as in send.
 func (a *Agent) tickHeartbeat(ctx context.Context) {
 	if a.heartbeat == nil || ctx.Err() != nil || !a.heartbeatDue() {
 		return
 	}
 	start := a.now()
 	a.lastHeartbeat = start
-	a.logHeartbeatError(a.heartbeat.Ping(ctx))
+	if a.dropped >= droppedFailureAfter {
+		a.logHeartbeatError(a.heartbeat.Fail(ctx))
+	} else {
+		a.logHeartbeatError(a.heartbeat.Ping(ctx))
+	}
 	a.extendIdle(a.now().Sub(start))
 }
 
@@ -48,7 +54,16 @@ func (a *Agent) tickHeartbeat(ctx context.Context) {
 // firstFailure for at least stalledAfter and no heartbeat went out within the
 // last heartbeatInterval.
 func (a *Agent) signalStalled(ctx context.Context, firstFailure time.Time) {
-	if a.heartbeat == nil || a.now().Sub(firstFailure) < stalledAfter || !a.heartbeatDue() {
+	if a.now().Sub(firstFailure) < stalledAfter {
+		return
+	}
+	a.signalFailure(ctx)
+}
+
+// signalFailure sends a failure signal unless no heartbeat is configured or
+// one went out within the last heartbeatInterval.
+func (a *Agent) signalFailure(ctx context.Context) {
+	if a.heartbeat == nil || !a.heartbeatDue() {
 		return
 	}
 	a.lastHeartbeat = a.now()

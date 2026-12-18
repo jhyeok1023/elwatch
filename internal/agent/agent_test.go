@@ -46,9 +46,26 @@ var rocky10Report = []string{
 }
 
 type fakeSource struct {
-	mu      sync.Mutex
-	entries []journal.Entry
-	err     error
+	mu       sync.Mutex
+	entries  []journal.Entry
+	err      error
+	caughtUp chan struct{}
+	once     sync.Once
+	closed   bool
+}
+
+func (s *fakeSource) CaughtUp() <-chan struct{} {
+	s.once.Do(func() { s.caughtUp = make(chan struct{}) })
+	return s.caughtUp
+}
+
+// markCaughtUp closes the CaughtUp channel; s.mu must be held.
+func (s *fakeSource) markCaughtUp() {
+	s.CaughtUp()
+	if !s.closed {
+		s.closed = true
+		close(s.caughtUp)
+	}
 }
 
 func (s *fakeSource) Next(ctx context.Context) (journal.Entry, error) {
@@ -60,6 +77,7 @@ func (s *fakeSource) Next(ctx context.Context) (journal.Entry, error) {
 		return e, nil
 	}
 	err := s.err
+	s.markCaughtUp()
 	s.mu.Unlock()
 	if err != nil {
 		return journal.Entry{}, err
