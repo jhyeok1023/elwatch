@@ -31,6 +31,19 @@ const acceptedPrefix = "Accepted "
 var acceptedRE = regexp.MustCompile(
 	`\AAccepted (\S+) for (\S+) from (\S+) port ([0-9]{1,5}) ssh2(?:: ([^\n]*))?\z`)
 
+// verboseAcceptedREs match the "Accepted ..." lines that sshd logs at
+// LogLevel VERBOSE while it checks a key or certificate (auth2-pubkeyfile.c,
+// auth2-pubkey.c and auth2-hostbased.c in OpenSSH 9.6p1). The login itself is
+// logged separately as "Accepted <method> for ...", so these are not events.
+// None of them can match a login line, whose third token is "for".
+var verboseAcceptedREs = []*regexp.Regexp{
+	regexp.MustCompile(`\AAccepted key [A-Z0-9-]+ \S+ found at [^\n]+\z`),
+	regexp.MustCompile(`\AAccepted certificate ID "[^\n]*" \(serial [0-9]+\) signed by CA [A-Z0-9-]+ \S+ found at [^\n]+\z`),
+	regexp.MustCompile(`\AAccepted certificate ID "[^\n]*" \(serial [0-9]+\) signed by [A-Z0-9-]+ CA \S+ via [^\n]+\z`),
+	regexp.MustCompile(`\AAccepted certificate ID "[^\n]*" signed by [A-Z0-9-]+ CA \S+ from [^\n]+\z`),
+	regexp.MustCompile(`\AAccepted [A-Z0-9-]+ public key \S+ from [^\n]+\z`),
+}
+
 var userRE = regexp.MustCompile(`\A[A-Za-z0-9._-]{1,31}\$?\z`)
 
 var fingerprintRE = regexp.MustCompile(`\ASHA256:[A-Za-z0-9+/]{43}\z`)
@@ -110,7 +123,9 @@ func NewParser(cfg Config) *Parser {
 // without an error for entries that are not successful logins. An entry that
 // looks like a successful login but comes from an untrusted source yields an
 // error wrapping ErrUntrustedSource; a trusted one that fails validation
-// yields an error wrapping ErrMalformed.
+// yields an error wrapping ErrMalformed. The key and certificate lines that
+// sshd logs at LogLevel VERBOSE are not logins and yield ok=false without an
+// error.
 func (p *Parser) Parse(e journal.Entry) (Event, bool, error) {
 	msg := e.Fields["MESSAGE"]
 	if !strings.HasPrefix(msg, acceptedPrefix) {
@@ -118,6 +133,12 @@ func (p *Parser) Parse(e journal.Entry) (Event, bool, error) {
 	}
 	if err := p.checkSource(e); err != nil {
 		return Event{}, false, err
+	}
+
+	// Skipping happens only after the source check so that a forged copy of
+	// these lines from another process is still reported.
+	if isVerboseAccepted(msg) {
+		return Event{}, false, nil
 	}
 
 	m := acceptedRE.FindStringSubmatch(msg)
@@ -153,6 +174,14 @@ func (p *Parser) Parse(e journal.Entry) (Event, bool, error) {
 		ev.KeyFingerprint = keyFingerprint(info)
 	}
 	return ev, true, nil
+}
+
+// isVerboseAccepted reports whether msg is one of the key or certificate lines
+// that sshd logs at LogLevel VERBOSE.
+func isVerboseAccepted(msg string) bool {
+	return slices.ContainsFunc(verboseAcceptedREs, func(re *regexp.Regexp) bool {
+		return re.MatchString(msg)
+	})
 }
 
 // keyFingerprint extracts the key's own fingerprint from the key information
