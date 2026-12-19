@@ -205,7 +205,7 @@ podman secret 이름을 바꾸면 `Secret=` 줄의 첫 값만 바꿉니다. `tar
 - 같은 `kind`가 두 번 나오면 에러입니다.
 - `units`, `comms`, `exes`는 빈 리스트일 수 없고, 항목은 비어 있지 않아야 하며 제어 문자를 포함할 수 없습니다. `comms` 항목은 15바이트 이하여야 합니다.
 - 경로(`journalDir`, `stateDir`, `exes` 항목)는 절대 경로이고 제어 문자를 포함할 수 없습니다.
-- `ignore` 항목은 올바른 systemd 유닛 이름이어야 합니다.
+- `units`와 `ignore` 항목은 올바른 systemd 유닛 이름이어야 합니다. `.service` 같은 유닛 종류 접미사가 있어야 하고, 인스턴스 없는 템플릿 이름(`sshd@.service`)은 쓸 수 없습니다.
 - `staleAfter`와 `maxRunTime`은 `1h` 이상의 Go duration이어야 합니다.
 - 에러에는 필드 이름, 줄 번호, 허용되는 값이 나옵니다. 잘못 붙여 넣은 비밀 값이 로그에 남지 않도록 입력한 값과 키 이름은 나오지 않습니다.
 

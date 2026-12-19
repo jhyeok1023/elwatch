@@ -390,7 +390,7 @@ func applySSHLoginAlert(c *Config, dec *yaml.Decoder) error {
 	if err := decodeSpec(dec, &spec); err != nil {
 		return err
 	}
-	if err := checkList("units", spec.Units, nil); err != nil {
+	if err := checkList("units", spec.Units, unitfail.CheckUnitName); err != nil {
 		return err
 	}
 	if err := checkList("comms", spec.Comms, checkComm); err != nil {
@@ -409,7 +409,7 @@ func applySecurityUpdateAlert(c *Config, dec *yaml.Decoder) error {
 	if err := decodeSpec(dec, &spec); err != nil {
 		return err
 	}
-	if err := checkList("units", spec.Units, nil); err != nil {
+	if err := checkList("units", spec.Units, unitfail.CheckUnitName); err != nil {
 		return err
 	}
 	if err := checkList("comms", spec.Comms, checkComm); err != nil {
