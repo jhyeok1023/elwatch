@@ -104,7 +104,8 @@ func WithSleep(sleep func(ctx context.Context, d time.Duration) error) Option {
 // be lost if the agent restarted from a later cursor. While a run is buffered
 // the cursor stays behind, so a restart re-reads entries that were already
 // notified and may send duplicate notifications. A restic backup can stay
-// buffered for as long as it runs.
+// buffered for as long as it runs, and for up to twice its maxRunTime if it
+// never ends, even after it was reported as unfinished.
 //
 // A notification that cannot be delivered is retried until it succeeds or the
 // agent stops, and holds back both the cursor and all later notifications.

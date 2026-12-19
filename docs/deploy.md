@@ -113,7 +113,7 @@ sudo journalctl --after-cursor="$(sudo cat "$dir/cursor")" _SYSTEMD_UNIT=sshd.se
 sudo ausearch -m AVC,USER_AVC -ts recent
 ```
 
-SSH 로그인 알림을 켠 경우, `journalctl`이 몇 분 지난 sshd 엔트리를 보여 주면 에이전트가 그 엔트리를 아직 처리하지 않은 것이다. dnf-automatic 실행이 버퍼에 있는 동안은 커서를 저장하지 않으므로 커서가 잠시 뒤처질 수 있다. 읽기 거부는 `ausearch`의 AVC로 확인한다 (8.3 참고).
+SSH 로그인 알림을 켠 경우, `journalctl`이 몇 분 지난 sshd 엔트리를 보여 주면 에이전트가 그 엔트리를 아직 처리하지 않은 것이다. dnf-automatic이나 restic 실행이 버퍼에 있는 동안은 커서를 저장하지 않으므로 커서가 잠시 뒤처질 수 있다. 읽기 거부는 `ausearch`의 AVC로 확인한다 (8.3 참고).
 
 ## 5. 설정 파일 설치와 quadlet 설치
 
