@@ -16,7 +16,11 @@ import (
 	"github.com/jhyeok1023/elwatch/internal/journal"
 )
 
-const maxInvocations = 16
+const (
+	maxInvocations = 16
+	// maxReleased is the number of reported invocation IDs remembered.
+	maxReleased = 32
+)
 
 const invocationIDLen = 32
 
@@ -55,6 +59,13 @@ type Config struct {
 	// clock from when entries are received, not from their journal timestamps.
 	IdleTimeout time.Duration
 
+	// EndGrace is how long Ready waits after systemd reported a run as
+	// finished before reporting it. journald receives service output and
+	// systemd's own messages on separate sockets, so the last lines of the
+	// output can be stored after the completion message. Like IdleTimeout it
+	// is measured on the collector's clock from when the message is received.
+	EndGrace time.Duration
+
 	// MaxLines is the maximum number of lines kept per invocation.
 	MaxLines int
 
@@ -68,6 +79,7 @@ func DefaultConfig() Config {
 		Units:       []string{"dnf-automatic-notifyonly.service"},
 		Comms:       []string{"dnf-automatic"},
 		IdleTimeout: 30 * time.Second,
+		EndGrace:    10 * time.Second,
 		MaxLines:    500,
 		MaxBytes:    64 << 10,
 	}
@@ -93,14 +105,18 @@ type Collector struct {
 	cfg   Config
 	units map[string]bool
 	runs  map[string]*run
-	now   func() time.Time
+	// released holds the IDs of recently reported runs, oldest first, so that
+	// output stored after the report does not start a new run.
+	released []string
+	now      func() time.Time
 }
 
 type run struct {
 	report   Report
 	bytes    int
 	lastSeen time.Time
-	finished bool
+	// endSeen is when systemd's completion message was received, or zero.
+	endSeen time.Time
 }
 
 // NewCollector returns a Collector for cfg, or an error if cfg is invalid.
@@ -113,6 +129,9 @@ func NewCollector(cfg Config) (*Collector, error) {
 	}
 	if cfg.IdleTimeout <= 0 {
 		return nil, fmt.Errorf("secupdate: idle timeout must be positive, got %v", cfg.IdleTimeout)
+	}
+	if cfg.EndGrace < 0 {
+		return nil, fmt.Errorf("secupdate: end grace must not be negative, got %v", cfg.EndGrace)
 	}
 	if cfg.MaxLines <= 0 {
 		return nil, fmt.Errorf("secupdate: max lines must be positive, got %d", cfg.MaxLines)
@@ -146,10 +165,15 @@ func NewCollector(cfg Config) (*Collector, error) {
 // well-formed invocation ID, yields an error wrapping ErrUntrustedSource.
 //
 // systemd's own message that a configured unit finished successfully is not a
-// report line: Add returns (false, nil) and marks the run ready. Once an invocation reaches MaxLines or MaxBytes
-// further lines are dropped and its report is marked Truncated; such entries
-// are still accepted. An entry that would start a new invocation beyond the
-// concurrency cap yields ErrTooManyInvocations and is dropped.
+// report line: Add returns (false, nil) and starts the run's EndGrace. Lines
+// of the run received during the grace still join its report. Lines of a run
+// that was already reported are ignored with (false, nil), after the checks
+// above, so that they do not start a new run.
+//
+// Once an invocation reaches MaxLines or MaxBytes further lines are dropped
+// and its report is marked Truncated; such entries are still accepted. An
+// entry that would start a new invocation beyond the concurrency cap yields
+// ErrTooManyInvocations and is dropped.
 func (c *Collector) Add(e journal.Entry) (bool, error) {
 	unit := e.Fields["_SYSTEMD_UNIT"]
 	if unit == ManagerScope {
@@ -172,7 +196,7 @@ func (c *Collector) Add(e journal.Entry) (bool, error) {
 		return false, fmt.Errorf("%w: unit %q has invalid invocation ID", ErrUntrustedSource, unit)
 	}
 	msg, ok := e.Fields["MESSAGE"]
-	if !ok {
+	if !ok || slices.Contains(c.released, id) {
 		return false, nil
 	}
 
@@ -214,7 +238,7 @@ func (c *Collector) Add(e journal.Entry) (bool, error) {
 }
 
 // markFinished handles an entry from the service manager and marks the run it
-// reports on as successfully finished. PID 1 names that run in the UNIT and
+// reports on as successfully finished, starting its EndGrace. PID 1 names that run in the UNIT and
 // INVOCATION_ID fields.
 func (c *Collector) markFinished(e journal.Entry) error {
 	unit := e.Fields["UNIT"]
@@ -225,7 +249,7 @@ func (c *Collector) markFinished(e journal.Entry) error {
 		return fmt.Errorf("%w: completion of unit %q not from PID 1", ErrUntrustedSource, unit)
 	}
 	if ru, ok := c.runs[e.Fields["INVOCATION_ID"]]; ok && ru.report.Unit == unit {
-		ru.finished = true
+		ru.endSeen = c.now()
 	}
 	return nil
 }
@@ -242,9 +266,9 @@ func (c *Collector) Flush(invocationID string) (Report, bool) {
 }
 
 // Ready removes and returns the reports of runs that systemd reported as
-// finished, or whose last entry was received more than IdleTimeout before
-// now, ordered by Start and then InvocationID. A report idle for exactly
-// IdleTimeout is not yet ready.
+// finished at least EndGrace before now, or that were not reported as finished
+// and whose last entry was received more than IdleTimeout before now, ordered by Start and then InvocationID. A
+// report idle for exactly IdleTimeout is not yet ready.
 //
 // Receipt time is used rather than the journal timestamp because a reader
 // catching up on an old journal would otherwise expire runs that are still
@@ -252,9 +276,17 @@ func (c *Collector) Flush(invocationID string) (Report, bool) {
 func (c *Collector) Ready(now time.Time) []Report {
 	var out []Report
 	for id, ru := range c.runs {
-		if ru.finished || now.Sub(ru.lastSeen) > c.cfg.IdleTimeout {
+		var due bool
+		if ru.endSeen.IsZero() {
+			due = now.Sub(ru.lastSeen) > c.cfg.IdleTimeout
+		} else {
+			// The grace is not cut short by an idle timeout that elapsed
+			// before the end message was received.
+			due = now.Sub(ru.endSeen) >= c.cfg.EndGrace
+		}
+		if due {
 			out = append(out, ru.report)
-			delete(c.runs, id)
+			c.release(id)
 		}
 	}
 	slices.SortFunc(out, func(a, b Report) int {
@@ -266,11 +298,24 @@ func (c *Collector) Ready(now time.Time) []Report {
 	return out
 }
 
-// ExtendIdle postpones the idle expiry of all buffered runs by d. Callers use
-// it to exclude time during which they could not pass entries to Add.
+// release forgets the run of id and remembers that it was reported.
+func (c *Collector) release(id string) {
+	delete(c.runs, id)
+	if len(c.released) == maxReleased {
+		c.released = c.released[1:]
+	}
+	c.released = append(c.released, id)
+}
+
+// ExtendIdle postpones the idle expiry and the end grace of all buffered runs
+// by d. Callers use it to exclude time during which they could not pass
+// entries to Add.
 func (c *Collector) ExtendIdle(d time.Duration) {
 	for _, ru := range c.runs {
 		ru.lastSeen = ru.lastSeen.Add(d)
+		if !ru.endSeen.IsZero() {
+			ru.endSeen = ru.endSeen.Add(d)
+		}
 	}
 }
 
@@ -289,7 +334,8 @@ func validInvocationID(id string) bool {
 	return true
 }
 
-// Len returns the number of invocations currently buffered.
+// Len returns the number of invocations currently buffered, including those
+// waiting out their EndGrace.
 func (c *Collector) Len() int {
 	return len(c.runs)
 }

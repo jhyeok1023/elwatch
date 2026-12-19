@@ -92,6 +92,7 @@ func TestNewCollectorValidation(t *testing.T) {
 		{"no units", func(c *Config) { c.Units = nil }},
 		{"empty unit", func(c *Config) { c.Units = []string{""} }},
 		{"zero idle", func(c *Config) { c.IdleTimeout = 0 }},
+		{"negative end grace", func(c *Config) { c.EndGrace = -time.Nanosecond }},
 		{"zero lines", func(c *Config) { c.MaxLines = 0 }},
 		{"zero bytes", func(c *Config) { c.MaxBytes = 0 }},
 	}
@@ -357,18 +358,164 @@ func TestReadyUsesReceiptTime(t *testing.T) {
 	}
 }
 
-func TestReadyOnSuccessMessage(t *testing.T) {
-	const unit = "dnf-automatic-notifyonly.service"
-	c := newCollector(t, nil)
-	mustAdd(t, c, good(idA, "a", t0))
-	mustAdd(t, c, good(idB, "b", t0))
-
-	if ok, err := c.Add(finished(unit, idA, t0)); ok || err != nil {
+// addFinished offers PID 1's success message for an invocation as if it were
+// received at at.
+func addFinished(t *testing.T, c *Collector, id string, at time.Time) {
+	t.Helper()
+	c.now = func() time.Time { return at }
+	if ok, err := c.Add(finished("dnf-automatic-notifyonly.service", id, at)); ok || err != nil {
 		t.Fatalf("Add(finished) = %v, %v; want false, nil", ok, err)
 	}
-	got := c.Ready(t0)
+}
+
+func TestReadyWaitsEndGraceAfterSuccessMessage(t *testing.T) {
+	const grace = 10 * time.Second
+	c := newCollector(t, func(c *Config) { c.EndGrace = grace })
+	mustAdd(t, c, good(idA, "a", t0))
+	mustAdd(t, c, good(idB, "b", t0))
+	addFinished(t, c, idA, t0)
+
+	if got := c.Ready(t0.Add(grace - time.Nanosecond)); len(got) != 0 {
+		t.Fatalf("Ready before the grace = %+v, want none", got)
+	}
+	got := c.Ready(t0.Add(grace))
 	if len(got) != 1 || got[0].InvocationID != idA {
-		t.Fatalf("Ready = %+v, want only invocation A", got)
+		t.Fatalf("Ready after the grace = %+v, want only invocation A", got)
+	}
+}
+
+func TestIdleTimeoutDoesNotCutEndGraceShort(t *testing.T) {
+	const grace = 10 * time.Second
+	c := newCollector(t, func(c *Config) { c.EndGrace = grace; c.IdleTimeout = 30 * time.Second })
+	mustAdd(t, c, good(idA, "a", t0))
+	end := t0.Add(time.Minute)
+	addFinished(t, c, idA, end)
+
+	if got := c.Ready(end.Add(grace - time.Nanosecond)); len(got) != 0 {
+		t.Fatalf("Ready before the grace = %+v, want none", got)
+	}
+	if got := c.Ready(end.Add(grace)); len(got) != 1 {
+		t.Fatalf("Ready after the grace returned %d reports, want 1", len(got))
+	}
+}
+
+func TestLateLineJoinsFinishedRun(t *testing.T) {
+	const grace = 10 * time.Second
+	c := newCollector(t, func(c *Config) { c.EndGrace = grace })
+	mustAdd(t, c, good(idA, "a1", t0))
+	addFinished(t, c, idA, t0.Add(time.Second))
+	mustAdd(t, c, good(idA, "a2", t0.Add(2*time.Second)))
+
+	if got := c.Ready(t0.Add(time.Second + grace - time.Nanosecond)); len(got) != 0 {
+		t.Fatalf("Ready before the grace = %+v, want none", got)
+	}
+	got := c.Ready(t0.Add(time.Second + grace))
+	if len(got) != 1 || !reflect.DeepEqual(got[0].Lines, []string{"a1", "a2"}) {
+		t.Fatalf("Ready = %+v, want one report with both lines", got)
+	}
+}
+
+func TestLateLineAfterReportDropped(t *testing.T) {
+	tests := []struct {
+		name string
+		// report buffers a run of idA and returns when it was reported.
+		report func(t *testing.T, c *Collector) time.Time
+	}{
+		{"finished run", func(t *testing.T, c *Collector) time.Time {
+			mustAdd(t, c, good(idA, "a1", t0))
+			addFinished(t, c, idA, t0)
+			now := t0.Add(DefaultConfig().EndGrace)
+			if got := c.Ready(now); len(got) != 1 {
+				t.Fatalf("Ready = %+v, want 1 report", got)
+			}
+			return now
+		}},
+		{"idle run", func(t *testing.T, c *Collector) time.Time {
+			mustAdd(t, c, good(idA, "a1", t0))
+			now := t0.Add(DefaultConfig().IdleTimeout + time.Nanosecond)
+			if got := c.Ready(now); len(got) != 1 {
+				t.Fatalf("Ready = %+v, want 1 report", got)
+			}
+			return now
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newCollector(t, nil)
+			now := tt.report(t, c)
+
+			c.now = func() time.Time { return now }
+			if ok, err := c.Add(good(idA, "late", now)); ok || err != nil {
+				t.Errorf("Add(late line) = %v, %v; want false, nil", ok, err)
+			}
+			if n := c.Len(); n != 0 {
+				t.Errorf("Len = %d after the late line, want 0", n)
+			}
+			if got := c.Ready(now.Add(time.Hour)); len(got) != 0 {
+				t.Errorf("Ready = %+v, want none", got)
+			}
+			addFinished(t, c, idA, now)
+			if got := c.Ready(now.Add(time.Hour)); len(got) != 0 {
+				t.Errorf("Ready after a late success message = %+v, want none", got)
+			}
+		})
+	}
+}
+
+func TestLateLineFromUntrustedSourceStillRejected(t *testing.T) {
+	c := newCollector(t, nil)
+	mustAdd(t, c, good(idA, "a1", t0))
+	addFinished(t, c, idA, t0)
+	c.Ready(t0.Add(time.Hour))
+
+	_, err := c.Add(entry("dnf-automatic-notifyonly.service", "1000", idA, "forged", t0))
+	if !errors.Is(err, ErrUntrustedSource) {
+		t.Errorf("Add = %v, want ErrUntrustedSource", err)
+	}
+}
+
+func TestReportedInvocationsRemembered(t *testing.T) {
+	c := newCollector(t, nil)
+	id := func(i int) string { return fmt.Sprintf("%032x", i+1) }
+	for i := 0; i <= maxReleased; i++ {
+		mustAdd(t, c, good(id(i), "x", t0))
+		addFinished(t, c, id(i), t0)
+		if got := c.Ready(t0.Add(time.Hour)); len(got) != 1 {
+			t.Fatalf("Ready = %+v, want 1 report", got)
+		}
+	}
+	if ok, err := c.Add(good(id(maxReleased), "late", t0)); ok || err != nil {
+		t.Errorf("Add to the newest reported run = %v, %v; want false, nil", ok, err)
+	}
+	if ok, err := c.Add(good(id(0), "again", t0)); !ok || err != nil {
+		t.Errorf("Add to the oldest reported run = %v, %v; want it forgotten (true, nil)", ok, err)
+	}
+}
+
+func TestLenCountsRunInEndGrace(t *testing.T) {
+	c := newCollector(t, nil)
+	mustAdd(t, c, good(idA, "a", t0))
+	addFinished(t, c, idA, t0)
+	if got := c.Len(); got != 1 {
+		t.Errorf("Len during the grace = %d, want 1", got)
+	}
+	c.Ready(t0.Add(DefaultConfig().EndGrace))
+	if got := c.Len(); got != 0 {
+		t.Errorf("Len after the report = %d, want 0", got)
+	}
+}
+
+func TestExtendIdleExtendsEndGrace(t *testing.T) {
+	const grace, blocked = 10 * time.Second, 20 * time.Second
+	c := newCollector(t, func(c *Config) { c.EndGrace = grace; c.IdleTimeout = time.Hour })
+	mustAdd(t, c, good(idA, "a", t0))
+	addFinished(t, c, idA, t0)
+	c.ExtendIdle(blocked)
+	if got := c.Ready(t0.Add(blocked + grace - time.Nanosecond)); len(got) != 0 {
+		t.Fatalf("Ready within the extended grace = %+v, want none", got)
+	}
+	if got := c.Ready(t0.Add(blocked + grace)); len(got) != 1 {
+		t.Fatalf("Ready after the extended grace returned %d reports, want 1", len(got))
 	}
 }
 
@@ -394,7 +541,7 @@ func TestSuccessMessageChecks(t *testing.T) {
 			if ok || !errors.Is(err, tt.wantErr) || (tt.wantErr == nil && err != nil) {
 				t.Fatalf("Add = %v, %v; want false, %v", ok, err, tt.wantErr)
 			}
-			if got := c.Ready(t0); len(got) != 0 {
+			if got := c.Ready(t0.Add(DefaultConfig().EndGrace)); len(got) != 0 {
 				t.Errorf("Ready = %+v, want none", got)
 			}
 		})
