@@ -85,7 +85,8 @@ func DefaultConfig() Config {
 
 // Report is the collected output of one service invocation.
 //
-// Lines are sanitized: control characters other than tab are replaced.
+// Lines are sanitized: control characters other than tab are replaced. Host
+// is empty if the journal's _HOSTNAME is not a plain hostname.
 type Report struct {
 	InvocationID string
 	Unit         string
@@ -207,7 +208,7 @@ func (c *Collector) Add(e journal.Entry) (bool, error) {
 		ru = &run{report: Report{
 			InvocationID: id,
 			Unit:         unit,
-			Host:         journal.Sanitize(e.Fields["_HOSTNAME"]),
+			Host:         journal.ValidHost(e.Fields["_HOSTNAME"]),
 			Start:        e.Realtime,
 			End:          e.Realtime,
 		}}
