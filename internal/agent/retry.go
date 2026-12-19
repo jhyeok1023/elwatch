@@ -15,8 +15,8 @@ import (
 // is a message rejected maxAttempts times because of its content: it is logged
 // and dropped so that one bad notification cannot block the journal. Dropping
 // droppedFailureAfter messages in a row, each less than droppedFailureDecay
-// after the one before, is signalled as a failure. Notifiers
-// scrub secrets from their errors, so the error is logged as is.
+// after the one before, is signalled as a failure. Notifiers scrub secrets
+// from their errors, so the error is logged as is.
 func (a *Agent) send(ctx context.Context, m notify.Message) bool {
 	a.attempted = true
 

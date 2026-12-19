@@ -784,7 +784,7 @@ func TestSuppressedFailureSavedOnTick(t *testing.T) {
 	})
 }
 
-func TestCancelKeepsCursorOfSilentEntries(t *testing.T) {
+func TestCancelSavesNoCursor(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newHarness(t, noiseEntries(5), WithSleep(sleepContext), WithTickInterval(defaultTickInterval))
 		stop := h.start(t)
