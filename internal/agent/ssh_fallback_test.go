@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jhyeok1023/elwatch/internal/journal"
 	"github.com/jhyeok1023/elwatch/internal/notify"
@@ -85,7 +86,7 @@ func TestMalformedSSHInvalidHost(t *testing.T) {
 func TestMalformedSSHFromUntrustedSourceNotNotified(t *testing.T) {
 	e := sshEntry("c1", "Accepted none for alice@example.com from 192.0.2.7 port 1 ssh2")
 	e.Fields["_UID"] = "1000"
-	h := newHarness(t, []journal.Entry{e})
+	h := newHarness(t, []journal.Entry{e}, WithTickInterval(time.Millisecond))
 	h.run(t, func() bool { return len(h.store.Saved()) == 1 })
 
 	if n := len(h.notifier.Messages()); n != 0 {

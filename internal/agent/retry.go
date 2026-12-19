@@ -14,9 +14,12 @@ import (
 // with exponential backoff, until m is delivered or ctx is done. The exception
 // is a message rejected maxAttempts times because of its content: it is logged
 // and dropped so that one bad notification cannot block the journal. Dropping
-// droppedFailureAfter messages in a row is signalled as a failure. Notifiers
-// scrub secrets from their errors, so the error is logged as is.
+// droppedFailureAfter messages in a row, each less than droppedFailureDecay
+// after the one before, is signalled as a failure. Notifiers scrub secrets
+// from their errors, so the error is logged as is.
 func (a *Agent) send(ctx context.Context, m notify.Message) bool {
+	a.attempted = true
+
 	// No entries are received while send blocks, so that time must not count
 	// as silence of a buffered dnf run.
 	start := a.now()
@@ -42,7 +45,9 @@ func (a *Agent) send(ctx context.Context, m notify.Message) bool {
 		}
 		if rejections == maxAttempts {
 			a.logger.Error("give up sending notification", "title", m.Title, "attempts", attempt, "err", err)
+			a.expireDropped()
 			a.dropped++
+			a.lastDropped = a.now()
 			if a.dropped >= droppedFailureAfter {
 				a.signalFailure(ctx)
 			}

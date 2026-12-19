@@ -87,11 +87,15 @@ func (a *Agent) sendBackupReport(ctx context.Context, r restic.Report) {
 	case r.Summary.Snapshot == "":
 		a.send(ctx, backupFailedMessage(r))
 	default:
-		recovered := a.lastBackup.Stale && !r.End.Before(a.lastBackup.Since)
+		// A snapshot on record was notified before this run was read again
+		// after a restart. It resolves nothing, and recording it again would
+		// clear the missing backup notified since.
+		replayed := r.Summary.Snapshot == a.lastBackup.Snapshot
+		recovered := !replayed && a.lastBackup.Stale && !r.End.Before(a.lastBackup.Since)
 		a.send(ctx, backupMessage(r, recovered))
 		// The run is read again after a restart. Recording it now would
 		// clear the missing backup that its alert has yet to resolve.
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || replayed {
 			return
 		}
 		a.recordBackup(r)
@@ -318,7 +322,7 @@ func issuesBody(r restic.Report) string {
 		lines = append(lines, fmt.Sprintf("… 외 %d줄", r.OmittedIssues))
 	}
 	lines = append(lines, r.TailIssues...)
-	return urlUserinfoRE.ReplaceAllString(strings.Join(lines, "\n"), "://***@")
+	return redactURLSecrets(strings.Join(lines, "\n"))
 }
 
 func formatCounts(c restic.Counts) string {

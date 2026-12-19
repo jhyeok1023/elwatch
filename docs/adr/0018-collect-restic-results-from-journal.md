@@ -1,6 +1,6 @@
 # 0018. restic 결과를 journal의 서비스 출력과 유닛 종료 메시지로 수집
 
-- Status: accepted
+- Status: superseded by 0021
 - Date: 2026-12-17
 
 ## Context

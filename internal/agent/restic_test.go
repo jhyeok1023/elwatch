@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jhyeok1023/elwatch/internal/journal"
@@ -236,6 +237,14 @@ func TestResticBackupProblems(t *testing.T) {
 			wantSev:   notify.SeverityCritical,
 			wantBody:  "Fatal: unable to open repository at rest:https://***@backup.example/repo",
 		},
+		{
+			name:      "query removed",
+			lines:     []string{"Fatal: unable to open repository at azure:https://backup.example/repo?sv=2024&sig=SECRET forbidden"},
+			result:    "exit-code",
+			wantTitle: "restic 백업 실패",
+			wantSev:   notify.SeverityCritical,
+			wantBody:  "Fatal: unable to open repository at azure:https://backup.example/repo?*** forbidden",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -334,6 +343,36 @@ func TestResticRecoveryAfterStale(t *testing.T) {
 	}
 }
 
+// A run that was recorded before a restart is read again when the journal
+// cursor was not saved. It must neither report the missing backup as resolved
+// nor clear it, or the missing backup is notified again on the next tick.
+func TestResticReplayedRunKeepsStale(t *testing.T) {
+	at := time.Now().Add(-30 * time.Hour)
+	initial := state.Backup{Since: at.Add(time.Minute), Snapshot: "127a8d8b", Host: "odyssey", Stale: true}
+	h := newResticHarness(t, resticRun("b", backupUnit, resticBackupOutput, restic.ResultSuccess, at), initial,
+		WithTickInterval(time.Millisecond))
+	h.run(t, func() bool {
+		if len(h.resticMessages()) == 0 {
+			return false
+		}
+		// Let a few ticks pass to show that no missing backup alert follows.
+		time.Sleep(20 * time.Millisecond)
+		return true
+	})
+
+	msgs := h.resticMessages()
+	if len(msgs) != 1 || msgs[0].Title != "restic 백업 완료" {
+		var titles []string
+		for _, m := range msgs {
+			titles = append(titles, m.Title)
+		}
+		t.Errorf("titles = %q, want only the plain completion", titles)
+	}
+	if got := h.backups.Get(); got != initial {
+		t.Errorf("backup = %+v, want %+v unchanged", got, initial)
+	}
+}
+
 func TestResticOldBackupDoesNotRewind(t *testing.T) {
 	now := time.Now()
 	initial := state.Backup{Since: now.Add(-time.Hour), Snapshot: "aaaaaaaa"}
@@ -374,7 +413,7 @@ func TestResticRunWithoutOutputNotNotified(t *testing.T) {
 	for _, result := range []string{restic.ResultSuccess, "exit-code"} {
 		t.Run(result, func(t *testing.T) {
 			e := resticEnd("e", backupUnit, result, time.Now())
-			h := newResticHarness(t, []journal.Entry{e}, state.Backup{Since: time.Now()})
+			h := newResticHarness(t, []journal.Entry{e}, state.Backup{Since: time.Now()}, WithTickInterval(time.Millisecond))
 			h.run(t, func() bool { return len(h.store.Saved()) == 1 })
 
 			if msgs := h.resticMessages(); len(msgs) != 0 {
@@ -403,34 +442,139 @@ func TestResticOlderSnapshotReplacesWatchStart(t *testing.T) {
 	}
 }
 
+func overdueMessages(h *resticHarness) []notify.Message {
+	var out []notify.Message
+	for _, m := range h.resticMessages() {
+		if m.Title == "restic 백업: 아직 끝나지 않음" {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// TestResticOverdueBackup checks that a run reported as unfinished still holds
+// the cursor: if the agent restarted from a later one, it would never see the
+// run's output again and could not report its result.
 func TestResticOverdueBackup(t *testing.T) {
-	entries := []journal.Entry{resticOutput("b0", backupUnit, "using parent snapshot 50dd7c39", time.Now())}
-	h := newResticHarness(t, entries, state.Backup{Since: time.Now()}, WithTickInterval(time.Millisecond))
-	overdue := func() []notify.Message {
-		var out []notify.Message
+	synctest.Test(t, func(t *testing.T) {
+		entries := []journal.Entry{resticOutput("b0", backupUnit, "using parent snapshot 50dd7c39", time.Now())}
+		h := newResticHarness(t, entries, state.Backup{Since: time.Now()})
+		stop := h.start(t)
+		defer stop()
+
+		time.Sleep(49 * time.Hour)
+		synctest.Wait()
+		overdue := overdueMessages(h)
+		if len(overdue) != 1 {
+			t.Fatalf("overdue messages = %d, want 1", len(overdue))
+		}
+		if m := overdue[0]; m.Severity != notify.SeverityWarning || fieldMap(m)["결과"] != "진행 중" {
+			t.Errorf("message = %+v", m)
+		}
+		if got := h.store.Saved(); len(got) != 0 {
+			t.Errorf("saved = %v after the overdue report, want the cursor held", got)
+		}
+	})
+}
+
+func TestResticOverdueBackupDroppedReleasesCursor(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		entries := []journal.Entry{resticOutput("b0", backupUnit, "using parent snapshot 50dd7c39", time.Now())}
+		h := newResticHarness(t, entries, state.Backup{Since: time.Now()})
+		stop := h.start(t)
+		defer stop()
+
+		time.Sleep(95 * time.Hour)
+		synctest.Wait()
+		if got := h.store.Saved(); len(got) != 0 {
+			t.Errorf("saved = %v before twice maxRunTime, want none", got)
+		}
+
+		time.Sleep(2 * time.Hour)
+		synctest.Wait()
+		if got := h.store.Saved(); !reflect.DeepEqual(got, []string{"b0"}) {
+			t.Errorf("saved = %v after the run was dropped, want [b0]", got)
+		}
+		if n := len(overdueMessages(h)); n != 1 {
+			t.Errorf("overdue messages = %d, want 1", n)
+		}
+	})
+}
+
+func TestResticOverdueCheckHoldsCursor(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		entries := []journal.Entry{resticOutput("c0", checkUnit, "load indexes", time.Now())}
+		h := newResticHarness(t, entries, state.Backup{Since: time.Now()})
+		stop := h.start(t)
+		defer stop()
+
+		time.Sleep(49 * time.Hour)
+		synctest.Wait()
+		var overdue int
 		for _, m := range h.resticMessages() {
-			if m.Title == "restic 백업: 아직 끝나지 않음" {
-				out = append(out, m)
+			if m.Title == "restic check: 아직 끝나지 않음" {
+				overdue++
 			}
 		}
-		return out
-	}
-	h.run(t, func() bool {
-		h.setOffset(49 * time.Hour)
-		return len(overdue()) == 1 && len(h.store.Saved()) == 1
-	})
+		if overdue != 1 {
+			t.Fatalf("overdue check messages = %d, want 1", overdue)
+		}
+		if got := h.store.Saved(); len(got) != 0 {
+			t.Errorf("saved = %v after the overdue report, want the cursor held", got)
+		}
 
-	// The run no longer holds the cursor once it has been reported overdue.
-	m := overdue()[0]
-	if m.Title != "restic 백업: 아직 끝나지 않음" || m.Severity != notify.SeverityWarning || fieldMap(m)["결과"] != "진행 중" {
-		t.Errorf("message = %+v", m)
-	}
+		time.Sleep(48 * time.Hour)
+		synctest.Wait()
+		if got := h.store.Saved(); !reflect.DeepEqual(got, []string{"c0"}) {
+			t.Errorf("saved = %v after the run was dropped, want [c0]", got)
+		}
+	})
+}
+
+// TestResticOverdueBackupReplayedAfterRestart restarts the agent from the
+// cursor that the overdue run held back. The finished run is then reported
+// and recorded. The overdue alert is sent again, because the replay reaches
+// entries more than maxRunTime after the run's first output before it reaches
+// the run's end.
+func TestResticOverdueBackupReplayedAfterRestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		at := time.Now().Add(-60 * time.Hour)
+		var entries []journal.Entry
+		for i, l := range resticBackupOutput {
+			entries = append(entries, resticOutput(fmt.Sprintf("b%d", i), backupUnit, l, at))
+		}
+		later := sshEntry("s0", "Accepted publickey for alice from 192.0.2.1 port 50000 ssh2: ED25519 SHA256:abc")
+		later.Realtime = at.Add(49 * time.Hour)
+		end := resticEnd("bend", backupUnit, restic.ResultSuccess, at.Add(50*time.Hour))
+		entries = append(entries, later, end)
+
+		h := newResticHarness(t, entries, state.Backup{Since: at})
+		stop := h.start(t)
+		defer stop()
+		synctest.Wait()
+
+		var titles []string
+		for _, m := range h.resticMessages() {
+			titles = append(titles, m.Title)
+		}
+		want := []string{"restic 백업: 아직 끝나지 않음", "restic 백업 완료"}
+		if !reflect.DeepEqual(titles, want) {
+			t.Errorf("restic titles = %v, want %v", titles, want)
+		}
+		wantBackup := state.Backup{Since: at.Add(50 * time.Hour), Snapshot: "127a8d8b", Host: "odyssey"}
+		if got := h.backups.Get(); got != wantBackup {
+			t.Errorf("backup = %+v, want %+v", got, wantBackup)
+		}
+		if got := h.store.Saved(); !reflect.DeepEqual(got, []string{"bend"}) {
+			t.Errorf("saved = %v, want the cursor after the run ended", got)
+		}
+	})
 }
 
 func TestResticSpoofedOutputLogged(t *testing.T) {
 	e := resticOutput("b0", backupUnit, "snapshot deadbeef saved", time.Now())
 	e.Fields["_UID"] = "1000"
-	h := newResticHarness(t, []journal.Entry{e}, state.Backup{Since: time.Now()})
+	h := newResticHarness(t, []journal.Entry{e}, state.Backup{Since: time.Now()}, WithTickInterval(time.Millisecond))
 	h.run(t, func() bool { return len(h.store.Saved()) == 1 })
 
 	if !strings.Contains(h.logs.String(), "possible spoofed restic log") {

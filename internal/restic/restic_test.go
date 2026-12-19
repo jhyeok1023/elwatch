@@ -249,8 +249,8 @@ func TestOverdueRunReportedTwice(t *testing.T) {
 	if len(rs) != 1 || rs[0].Result != "" {
 		t.Fatalf("Ready after MaxRunTime = %+v, want one unfinished report", rs)
 	}
-	if c.Len() != 0 {
-		t.Errorf("Len = %d after the overdue report, want 0 so the cursor moves on", c.Len())
+	if c.Len() != 1 {
+		t.Errorf("Len = %d after the overdue report, want 1 so the cursor is held", c.Len())
 	}
 	if rs := c.Ready(overdue.Add(time.Hour)); len(rs) != 0 {
 		t.Errorf("Ready again = %+v, want the overdue run reported once", rs)
@@ -272,8 +272,14 @@ func TestOverdueRunDropped(t *testing.T) {
 		t.Fatalf("Add: %v", err)
 	}
 	c.Ready(t0.Add(49 * time.Hour))
+	if rs := c.Ready(t0.Add(95 * time.Hour)); len(rs) != 0 || c.Len() != 1 {
+		t.Errorf("Ready = %+v, Len %d before twice MaxRunTime; want the run still held", rs, c.Len())
+	}
 	if rs := c.Ready(t0.Add(97 * time.Hour)); len(rs) != 0 {
 		t.Errorf("Ready = %+v, want the abandoned run dropped silently", rs)
+	}
+	if c.Len() != 0 {
+		t.Errorf("Len = %d after the drop, want 0 so the cursor moves on", c.Len())
 	}
 	if _, err := c.Add(endEntry(invID, ResultSuccess, t0)); err != nil {
 		t.Fatalf("Add: %v", err)
@@ -555,8 +561,8 @@ func TestOverdueByJournalTime(t *testing.T) {
 	if rs := c.Ready(t0); len(rs) != 1 || rs[0].Result != "" {
 		t.Errorf("Ready = %+v, want one unfinished report", rs)
 	}
-	if c.Len() != 0 {
-		t.Errorf("Len = %d, want the overdue run to release the cursor", c.Len())
+	if c.Len() != 1 {
+		t.Errorf("Len = %d, want the overdue run to keep holding the cursor", c.Len())
 	}
 }
 
@@ -639,7 +645,7 @@ func TestIssuesKeepFinalFatal(t *testing.T) {
 	}
 }
 
-func TestOverdueRunCountedAgainOnOutput(t *testing.T) {
+func TestOverdueRunHeldOnOutput(t *testing.T) {
 	c := newCollector(t)
 	if _, err := c.Add(outputEntry(invID, "using parent snapshot 189a4eca")); err != nil {
 		t.Fatalf("Add: %v", err)
@@ -647,9 +653,6 @@ func TestOverdueRunCountedAgainOnOutput(t *testing.T) {
 	overdue := t0.Add(48*time.Hour + time.Second)
 	if rs := c.Ready(overdue); len(rs) != 1 {
 		t.Fatalf("Ready = %d reports, want the overdue report", len(rs))
-	}
-	if c.Len() != 0 {
-		t.Fatalf("Len = %d, want 0 after the overdue report", c.Len())
 	}
 	if _, err := c.Add(outputEntry(invID, "snapshot 50dd7c39 saved")); err != nil {
 		t.Fatalf("Add: %v", err)
