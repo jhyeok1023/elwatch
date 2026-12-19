@@ -23,17 +23,17 @@ type Entry struct {
 	Cursor   string
 }
 
-// Sanitize replaces invalid UTF-8, control characters other than tab, and
-// Unicode format characters (such as bidirectional overrides) with U+FFFD so
-// that journal content cannot inject terminal or layout control into
-// notifications.
+// Sanitize replaces invalid UTF-8, control characters other than tab, Unicode
+// format characters (such as bidirectional overrides), and the Unicode line
+// and paragraph separators (U+2028, U+2029) with U+FFFD so that journal
+// content cannot inject terminal or layout control into notifications.
 func Sanitize(s string) string {
 	s = strings.ToValidUTF8(s, "�")
 	return strings.Map(func(r rune) rune {
 		if r == '\t' {
 			return r
 		}
-		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+		if unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) {
 			return '�'
 		}
 		return r

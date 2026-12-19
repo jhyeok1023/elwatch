@@ -203,6 +203,26 @@ func TestLinesSanitized(t *testing.T) {
 	}
 }
 
+func TestHostValidated(t *testing.T) {
+	for _, tt := range []struct{ name, host, want string }{
+		{"plain", "web-01.example.com", "web-01.example.com"},
+		{"line separator", "web\u202801", ""},
+		{"bidi override", "web\u202e01", ""},
+		{"newline", "web01\n@everyone", ""},
+		{"space", "web 01", ""},
+		{"empty", "", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newCollector(t, nil)
+			mustAdd(t, c, with(good(idA, "a", t0), "_HOSTNAME", tt.host))
+			r, _ := c.Flush(idA)
+			if r.Host != tt.want {
+				t.Errorf("Host = %q, want %q", r.Host, tt.want)
+			}
+		})
+	}
+}
+
 func TestTruncation(t *testing.T) {
 	tests := []struct {
 		name      string

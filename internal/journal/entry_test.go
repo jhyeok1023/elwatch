@@ -15,6 +15,8 @@ func TestSanitize(t *testing.T) {
 		{"nul", "a\x00b", "a�b"},
 		{"c1 control", "a\u009bb", "a�b"},
 		{"bidi override", "a\u202eb", "a�b"},
+		{"line separator", "a\u2028b", "a�b"},
+		{"paragraph separator", "a\u2029b", "a�b"},
 		{"invalid utf8", "a\xffb", "a�b"},
 		{"non-ascii kept", "업데이트", "업데이트"},
 	}
