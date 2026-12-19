@@ -416,49 +416,46 @@ func TestLateLineJoinsFinishedRun(t *testing.T) {
 }
 
 func TestLateLineAfterReportDropped(t *testing.T) {
-	tests := []struct {
-		name string
-		// report buffers a run of idA and returns when it was reported.
-		report func(t *testing.T, c *Collector) time.Time
-	}{
-		{"finished run", func(t *testing.T, c *Collector) time.Time {
-			mustAdd(t, c, good(idA, "a1", t0))
-			addFinished(t, c, idA, t0)
-			now := t0.Add(DefaultConfig().EndGrace)
-			if got := c.Ready(now); len(got) != 1 {
-				t.Fatalf("Ready = %+v, want 1 report", got)
-			}
-			return now
-		}},
-		{"idle run", func(t *testing.T, c *Collector) time.Time {
-			mustAdd(t, c, good(idA, "a1", t0))
-			now := t0.Add(DefaultConfig().IdleTimeout + time.Nanosecond)
-			if got := c.Ready(now); len(got) != 1 {
-				t.Fatalf("Ready = %+v, want 1 report", got)
-			}
-			return now
-		}},
+	c := newCollector(t, nil)
+	mustAdd(t, c, good(idA, "a1", t0))
+	addFinished(t, c, idA, t0)
+	now := t0.Add(DefaultConfig().EndGrace)
+	if got := c.Ready(now); len(got) != 1 {
+		t.Fatalf("Ready = %+v, want 1 report", got)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			c := newCollector(t, nil)
-			now := tt.report(t, c)
 
-			c.now = func() time.Time { return now }
-			if ok, err := c.Add(good(idA, "late", now)); ok || err != nil {
-				t.Errorf("Add(late line) = %v, %v; want false, nil", ok, err)
-			}
-			if n := c.Len(); n != 0 {
-				t.Errorf("Len = %d after the late line, want 0", n)
-			}
-			if got := c.Ready(now.Add(time.Hour)); len(got) != 0 {
-				t.Errorf("Ready = %+v, want none", got)
-			}
-			addFinished(t, c, idA, now)
-			if got := c.Ready(now.Add(time.Hour)); len(got) != 0 {
-				t.Errorf("Ready after a late success message = %+v, want none", got)
-			}
-		})
+	c.now = func() time.Time { return now }
+	if ok, err := c.Add(good(idA, "late", now)); ok || err != nil {
+		t.Errorf("Add(late line) = %v, %v; want false, nil", ok, err)
+	}
+	if n := c.Len(); n != 0 {
+		t.Errorf("Len = %d after the late line, want 0", n)
+	}
+	if got := c.Ready(now.Add(time.Hour)); len(got) != 0 {
+		t.Errorf("Ready = %+v, want none", got)
+	}
+	addFinished(t, c, idA, now)
+	if got := c.Ready(now.Add(time.Hour)); len(got) != 0 {
+		t.Errorf("Ready after a late success message = %+v, want none", got)
+	}
+}
+
+func TestOutputAfterIdleReportStartsNewRun(t *testing.T) {
+	c := newCollector(t, nil)
+	mustAdd(t, c, good(idA, "a1", t0))
+	now := t0.Add(DefaultConfig().IdleTimeout + time.Nanosecond)
+	if got := c.Ready(now); len(got) != 1 {
+		t.Fatalf("Ready = %+v, want 1 report", got)
+	}
+
+	c.now = func() time.Time { return now }
+	if ok, err := c.Add(good(idA, "a2", now)); !ok || err != nil {
+		t.Errorf("Add(output after idle report) = %v, %v; want true, nil", ok, err)
+	}
+	addFinished(t, c, idA, now)
+	got := c.Ready(now.Add(DefaultConfig().EndGrace))
+	if len(got) != 1 || !reflect.DeepEqual(got[0].Lines, []string{"a2"}) {
+		t.Errorf("Ready = %+v, want one report with the later output", got)
 	}
 }
 

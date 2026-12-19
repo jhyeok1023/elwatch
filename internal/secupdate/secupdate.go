@@ -105,8 +105,9 @@ type Collector struct {
 	cfg   Config
 	units map[string]bool
 	runs  map[string]*run
-	// released holds the IDs of recently reported runs, oldest first, so that
-	// output stored after the report does not start a new run.
+	// released holds the IDs of recently reported runs that systemd reported
+	// as finished, oldest first, so that output stored after the report does
+	// not start a new run.
 	released []string
 	now      func() time.Time
 }
@@ -238,8 +239,8 @@ func (c *Collector) Add(e journal.Entry) (bool, error) {
 }
 
 // markFinished handles an entry from the service manager and marks the run it
-// reports on as successfully finished, starting its EndGrace. PID 1 names that run in the UNIT and
-// INVOCATION_ID fields.
+// reports on as successfully finished, starting its EndGrace. PID 1 names
+// that run in the UNIT and INVOCATION_ID fields.
 func (c *Collector) markFinished(e journal.Entry) error {
 	unit := e.Fields["UNIT"]
 	if !c.units[unit] || e.Fields["MESSAGE_ID"] != unitSuccessMessageID {
@@ -266,9 +267,10 @@ func (c *Collector) Flush(invocationID string) (Report, bool) {
 }
 
 // Ready removes and returns the reports of runs that systemd reported as
-// finished at least EndGrace before now, or that were not reported as finished
-// and whose last entry was received more than IdleTimeout before now, ordered by Start and then InvocationID. A
-// report idle for exactly IdleTimeout is not yet ready.
+// finished at least EndGrace before now, or that were not reported as
+// finished and whose last entry was received more than IdleTimeout before now,
+// ordered by Start and then InvocationID. A report idle for exactly
+// IdleTimeout is not yet ready.
 //
 // Receipt time is used rather than the journal timestamp because a reader
 // catching up on an old journal would otherwise expire runs that are still
@@ -276,15 +278,18 @@ func (c *Collector) Flush(invocationID string) (Report, bool) {
 func (c *Collector) Ready(now time.Time) []Report {
 	var out []Report
 	for id, ru := range c.runs {
-		var due bool
 		if ru.endSeen.IsZero() {
-			due = now.Sub(ru.lastSeen) > c.cfg.IdleTimeout
-		} else {
-			// The grace is not cut short by an idle timeout that elapsed
-			// before the end message was received.
-			due = now.Sub(ru.endSeen) >= c.cfg.EndGrace
+			// A run that only went quiet may still be running, so output that
+			// follows starts a new run and is reported rather than dropped.
+			if now.Sub(ru.lastSeen) > c.cfg.IdleTimeout {
+				out = append(out, ru.report)
+				delete(c.runs, id)
+			}
+			continue
 		}
-		if due {
+		// The grace is not cut short by an idle timeout that elapsed before
+		// the end message was received.
+		if now.Sub(ru.endSeen) >= c.cfg.EndGrace {
 			out = append(out, ru.report)
 			c.release(id)
 		}
@@ -298,7 +303,7 @@ func (c *Collector) Ready(now time.Time) []Report {
 	return out
 }
 
-// release forgets the run of id and remembers that it was reported.
+// release forgets the finished run of id and remembers that it was reported.
 func (c *Collector) release(id string) {
 	delete(c.runs, id)
 	if len(c.released) == maxReleased {
