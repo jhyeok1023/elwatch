@@ -59,7 +59,26 @@ func TestRawUpdateMessageHidesURLCredentials(t *testing.T) {
 	tests := []struct{ name, line, want string }{
 		{"user and password", "Status code: 404 for https://user:pw@repo.example/x (IP: 192.0.2.1)", "Status code: 404 for https://***@repo.example/x (IP: 192.0.2.1)"},
 		{"at sign in password", "https://user:p@w@repo.example/x", "https://***@repo.example/x"},
+		{"user only", "https://user@repo.example/x", "https://***@repo.example/x"},
+		{"slash in password", "https://user:pa/ss@repo.example/x", "https://***@repo.example/x"},
+		{"slash and at sign in password", "https://user:p@ss/word@repo.example/x", "https://***@repo.example/x"},
+		{"question mark in password", "https://user:pa?ss@repo.example/x", "https://***@***"},
+		{"hash in password", "https://user:pa#ss@repo.example/x", "https://***@***"},
+		{"port and at sign in query", "https://repo.example:8443/x?token=abc@def", "https://***@***"},
+		{"query", "Status code: 403 for https://repo.example/x?token=SECRET&sig=abc (IP: 192.0.2.1)", "Status code: 403 for https://repo.example/x?*** (IP: 192.0.2.1)"},
+		{"fragment", "https://repo.example/x#access_token=SECRET", "https://repo.example/x#***"},
+		{"query and fragment", "https://repo.example/x?a=SECRET#frag", "https://repo.example/x?***"},
+		{"credentials and query", "https://user:pw@repo.example/x?token=SECRET", "https://***@repo.example/x?***"},
+		{"at sign in query", "https://repo.example/x?mail=a@example.com", "https://repo.example/x?***"},
+		{"url in query", "https://repo.example/x?next=https://user:pw@other.example/y", "https://repo.example/x?***"},
+		{"several urls", "https://u:p@a.example/x?t=1 then https://b.example/y?k=v and https://c.example/z", "https://***@a.example/x?*** then https://b.example/y?*** and https://c.example/z"},
+		{"urls without space", "https://u:p@a.example/x,https://v:q@b.example/y", "https://***@b.example/y"},
+		{"prefixed scheme", "rest:https://user:pass@repo.example/x", "rest:https://***@repo.example/x"},
 		{"no credentials", "https://repo.example/pkg@1/x", "https://repo.example/pkg@1/x"},
+		{"port without credentials", "https://repo.example:8443/pkg/x", "https://repo.example:8443/pkg/x"},
+		{"email without scheme", "Error: mail alice@example.com failed", "Error: mail alice@example.com failed"},
+		{"user at host without scheme", "Error: cannot reach user@host", "Error: cannot reach user@host"},
+		{"credentials without scheme", "Error: user:pw@host rejected ? #1", "Error: user:pw@host rejected ? #1"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
