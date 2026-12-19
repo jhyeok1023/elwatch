@@ -88,7 +88,7 @@ sudo bash -c 'read -rsp "Discord webhook URL: " url; echo; printf "%s" "$url" | 
 
 ## 4. Healthchecks.io 체크와 heartbeat secret 생성
 
-에이전트는 시작하고 1분이 지난 뒤부터 1분마다 Healthchecks.io에 ping을 보내고(ADR 0010), 알림 전송이 1분 넘게 막히면 `/fail`을 보낸다. ELWatch의 Discord 웹훅이 막혀도 알려야 하므로 알림 채널은 웹훅이 아닌 것(예: 이메일)으로 정한다.
+에이전트는 시작하고 1분이 지난 뒤부터 1분마다 Healthchecks.io에 ping을 보내고(ADR 0010), 알림 전송이 1분 넘게 막히거나 알림 3건을 연속으로 버리면 `/fail`을 보낸다(ADR 0023). ELWatch의 Discord 웹훅이 막혀도 알려야 하므로 알림 채널은 웹훅이 아닌 것(예: 이메일)으로 정한다.
 
 1. Healthchecks.io에서 체크를 만든다. Period는 1분, Grace는 5분으로 둔다.
 2. 체크 설정에서 "Only POST"를 켠다.
@@ -114,7 +114,7 @@ sudo journalctl --after-cursor="$(sudo cat "$dir/cursor")" _SYSTEMD_UNIT=sshd.se
 sudo ausearch -m AVC,USER_AVC -ts recent
 ```
 
-SSH 로그인 알림을 켠 경우, `journalctl`이 몇 분 지난 sshd 엔트리를 보여 주면 에이전트가 그 엔트리를 아직 처리하지 않은 것이다. 알림을 보내지 않은 엔트리의 커서는 5초 주기로 저장하고, dnf-automatic이나 restic 실행이 버퍼에 있는 동안은 저장하지 않으므로 커서가 잠시 뒤처질 수 있다. 읽기 거부는 `ausearch`의 AVC로 확인한다 (8.3 참고).
+SSH 로그인 알림을 켠 경우, `journalctl`이 몇 분 지난 sshd 엔트리를 보여 주면 에이전트가 그 엔트리를 아직 처리하지 않은 것이다. 알림을 보내지 않은 엔트리의 커서는 5초 주기로 저장하고, dnf-automatic이나 restic 실행이 버퍼에 있는 동안은 저장하지 않는다. 그래서 커서가 dnf-automatic 실행 중에는 수 분, restic 실행 중에는 최대 `maxRunTime`의 두 배(기본 96시간)까지 뒤처질 수 있으니, 그런 실행이 진행 중이면 오래된 엔트리를 이상으로 보지 않는다. 읽기 거부는 `ausearch`의 AVC로 확인한다 (8.3 참고).
 
 ## 5. 설정 파일 설치와 quadlet 설치
 
