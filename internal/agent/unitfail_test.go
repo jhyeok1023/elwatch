@@ -2,6 +2,7 @@ package agent
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -45,8 +46,12 @@ func unitsOf(msgs []notify.Message) []string {
 
 func runFailures(t *testing.T, entries []journal.Entry) *harness {
 	t.Helper()
-	h := newHarness(t, entries)
-	h.run(t, func() bool { return len(h.store.Saved()) == len(entries) })
+	h := newHarness(t, entries, WithTickInterval(time.Millisecond))
+	last := entries[len(entries)-1].Cursor
+	h.run(t, func() bool {
+		saved := h.store.Saved()
+		return len(saved) > 0 && saved[len(saved)-1] == last
+	})
 	return h
 }
 
@@ -191,7 +196,7 @@ func TestUnitFailureIgnoredUnit(t *testing.T) {
 		failureEntry("c2", "sshd.service", t0),
 	})
 	h.agent.units = unitfail.NewParser(unitfail.Config{Ignore: []string{"nginx.service"}})
-	h.run(t, func() bool { return len(h.store.Saved()) == 2 })
+	h.run(t, func() bool { return slices.Contains(h.store.Saved(), "c2") })
 
 	if got := unitsOf(h.notifier.Messages()); !reflect.DeepEqual(got, []string{"sshd.service"}) {
 		t.Errorf("notified units = %v, want [sshd.service]", got)

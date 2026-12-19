@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"log/slog"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jhyeok1023/elwatch/internal/journal"
@@ -429,7 +431,7 @@ func TestSSHUnknownHost(t *testing.T) {
 func TestSpoofedSSHNotNotified(t *testing.T) {
 	e := sshEntry("c1", "Accepted publickey for root from 192.0.2.7 port 1 ssh2")
 	e.Fields["_UID"] = "1000"
-	h := newHarness(t, []journal.Entry{e})
+	h := newHarness(t, []journal.Entry{e}, WithTickInterval(time.Millisecond))
 	h.run(t, func() bool { return len(h.store.Saved()) == 1 })
 
 	if n := len(h.notifier.Messages()); n != 0 {
@@ -535,7 +537,7 @@ func TestUnparsableReportSendsRawLines(t *testing.T) {
 
 func TestReportWithoutUpdatesNotNotified(t *testing.T) {
 	entries := []journal.Entry{dnfEntry("d0", "No security updates needed, but 3 updates available"), dnfFinished("fin")}
-	h := newHarness(t, entries)
+	h := newHarness(t, entries, WithTickInterval(time.Millisecond))
 	h.run(t, func() bool { return len(h.store.Saved()) > 0 })
 	if n := len(h.notifier.Messages()); n != 0 {
 		t.Errorf("got %d messages, want 0", n)
@@ -644,4 +646,149 @@ func TestCancelReturnsNil(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run did not return")
 	}
+}
+
+// noiseEntries returns n sshd entries that match no alert.
+func noiseEntries(n int) []journal.Entry {
+	var es []journal.Entry
+	for i := range n {
+		es = append(es, sshEntry(fmt.Sprintf("n%d", i), "Connection closed by 192.0.2.7 port 1 [preauth]"))
+	}
+	return es
+}
+
+func TestCursorOfSilentEntriesSavedOnTick(t *testing.T) {
+	const n = 100
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t, noiseEntries(n), WithSleep(sleepContext), WithTickInterval(defaultTickInterval))
+		stop := h.start(t)
+		synctest.Wait()
+		if got := h.store.Saved(); len(got) != 0 {
+			t.Errorf("saved %d cursors before the tick, want none", len(got))
+		}
+
+		time.Sleep(defaultTickInterval)
+		synctest.Wait()
+		if got, want := h.store.Saved(), []string{fmt.Sprintf("n%d", n-1)}; !reflect.DeepEqual(got, want) {
+			t.Errorf("saved = %v, want %v", got, want)
+		}
+
+		time.Sleep(3 * defaultTickInterval)
+		synctest.Wait()
+		if got := h.store.Saved(); len(got) != 1 {
+			t.Errorf("saved = %v, want no further saves while nothing changed", got)
+		}
+		if got := h.notifier.Messages(); len(got) != 0 {
+			t.Errorf("messages = %+v, want none", got)
+		}
+		stop()
+	})
+}
+
+func TestCursorSavedAtOnceAfterNotification(t *testing.T) {
+	entries := slices.Concat(noiseEntries(3), loginEntries(), []journal.Entry{sshEntry("n9", "Connection closed by 192.0.2.7 port 1 [preauth]")})
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t, entries, WithSleep(sleepContext), WithTickInterval(defaultTickInterval))
+		stop := h.start(t)
+		synctest.Wait()
+		if got := h.store.Saved(); !reflect.DeepEqual(got, []string{"c1"}) {
+			t.Errorf("saved = %v, want [c1] and nothing for the silent entries around it", got)
+		}
+
+		time.Sleep(defaultTickInterval)
+		synctest.Wait()
+		if got := h.store.Saved(); !reflect.DeepEqual(got, []string{"c1", "n9"}) {
+			t.Errorf("saved = %v, want [c1 n9]", got)
+		}
+		stop()
+	})
+}
+
+func TestCursorSavedAtOnceAfterDroppedNotification(t *testing.T) {
+	entries := slices.Concat(noiseEntries(2), loginEntries())
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t, entries, WithSleep(sleepContext), WithTickInterval(defaultTickInterval))
+		h.agent.notifier = notifierFunc(func(context.Context, notify.Message) error {
+			return &discord.StatusError{StatusCode: 400}
+		})
+		stop := h.start(t)
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if got := h.store.Saved(); !reflect.DeepEqual(got, []string{"c1"}) {
+			t.Errorf("saved = %v, want [c1]", got)
+		}
+		stop()
+	})
+}
+
+func TestCursorSavedAtOnceAfterReportNotification(t *testing.T) {
+	entries := slices.Concat(noiseEntries(2), dnfRun("d"), []journal.Entry{dnfFinished("fin")})
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t, entries, WithSleep(sleepContext), WithTickInterval(defaultTickInterval))
+		stop := h.start(t)
+		synctest.Wait()
+		if n := len(h.notifier.Messages()); n != 1 {
+			t.Fatalf("got %d messages, want 1", n)
+		}
+		if got := h.store.Saved(); !reflect.DeepEqual(got, []string{"fin"}) {
+			t.Errorf("saved = %v, want [fin]", got)
+		}
+		stop()
+	})
+}
+
+func TestCursorHeldWhenNotifiedWhileRunBuffered(t *testing.T) {
+	run := dnfRun("d")
+	entries := slices.Concat(run[:3], loginEntries(), run[3:])
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t, entries, WithSleep(sleepContext), WithTickInterval(defaultTickInterval))
+		stop := h.start(t)
+		time.Sleep(3 * defaultTickInterval)
+		synctest.Wait()
+		if n := len(h.notifier.Messages()); n != 1 {
+			t.Errorf("got %d messages, want only the login", n)
+		}
+		if got := h.store.Saved(); len(got) != 0 {
+			t.Errorf("saved = %v while the run is buffered, want none", got)
+		}
+		stop()
+	})
+}
+
+func TestSuppressedFailureSavedOnTick(t *testing.T) {
+	entries := []journal.Entry{
+		failureEntry("c1", "nginx.service", t0),
+		failureEntry("c2", "nginx.service", t0.Add(time.Minute)),
+		failureEntry("c3", "nginx.service", t0.Add(2*time.Minute)),
+	}
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t, entries, WithSleep(sleepContext), WithTickInterval(defaultTickInterval))
+		stop := h.start(t)
+		synctest.Wait()
+		if got := h.store.Saved(); !reflect.DeepEqual(got, []string{"c1"}) {
+			t.Errorf("saved = %v, want [c1]: suppressed failures are not notifications", got)
+		}
+
+		time.Sleep(defaultTickInterval)
+		synctest.Wait()
+		if got := h.store.Saved(); !reflect.DeepEqual(got, []string{"c1", "c3"}) {
+			t.Errorf("saved = %v, want [c1 c3]", got)
+		}
+		if n := len(h.notifier.Messages()); n != 1 {
+			t.Errorf("got %d messages, want 1", n)
+		}
+		stop()
+	})
+}
+
+func TestCancelKeepsCursorOfSilentEntries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t, noiseEntries(5), WithSleep(sleepContext), WithTickInterval(defaultTickInterval))
+		stop := h.start(t)
+		synctest.Wait()
+		stop()
+		if got := h.store.Saved(); len(got) != 0 {
+			t.Errorf("saved = %v on shutdown, want none", got)
+		}
+	})
 }

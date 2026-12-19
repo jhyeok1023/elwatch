@@ -18,6 +18,8 @@ import (
 // after the one before, is signalled as a failure. Notifiers
 // scrub secrets from their errors, so the error is logged as is.
 func (a *Agent) send(ctx context.Context, m notify.Message) bool {
+	a.attempted = true
+
 	// No entries are received while send blocks, so that time must not count
 	// as silence of a buffered dnf run.
 	start := a.now()

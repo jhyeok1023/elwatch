@@ -29,7 +29,7 @@ func TestDisabledFeatures(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			h := newHarness(t, entries)
+			h := newHarness(t, entries, WithTickInterval(time.Millisecond))
 			tt.disable(h.agent)
 			h.run(t, func() bool { return h.store.Saved() != nil && h.store.Saved()[len(h.store.Saved())-1] == "fin" })
 
