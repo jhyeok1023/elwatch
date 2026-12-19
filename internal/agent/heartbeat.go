@@ -34,12 +34,14 @@ func (a *Agent) heartbeatDue() bool {
 
 // tickHeartbeat sends a ping when one is due, or a failure signal while
 // droppedFailureAfter or more notifications in a row were dropped, so that the
-// check does not return to up. The time spent counts as blocked time of the
-// update collector, as in send.
+// check does not return to up. Dropped notifications expire after
+// droppedFailureDecay. The time spent counts as blocked time of the update
+// collector, as in send.
 func (a *Agent) tickHeartbeat(ctx context.Context) {
 	if a.heartbeat == nil || ctx.Err() != nil || !a.heartbeatDue() {
 		return
 	}
+	a.expireDropped()
 	start := a.now()
 	a.lastHeartbeat = start
 	if a.dropped >= droppedFailureAfter {
@@ -48,6 +50,27 @@ func (a *Agent) tickHeartbeat(ctx context.Context) {
 		a.logHeartbeatError(a.heartbeat.Ping(ctx))
 	}
 	a.extendIdle(a.now().Sub(start))
+}
+
+// expireDropped forgets the dropped notifications once droppedFailureDecay
+// has passed since the last one. A last drop later than now means the clock
+// was set back; it is not trusted, because it could keep the failure signal
+// going for as long as the clock was set back, and is measured again from now.
+func (a *Agent) expireDropped() {
+	if a.dropped == 0 {
+		return
+	}
+	now := a.now()
+	elapsed := now.Sub(a.lastDropped)
+	if elapsed < 0 {
+		a.lastDropped = now
+		return
+	}
+	if elapsed < droppedFailureDecay {
+		return
+	}
+	a.logger.Info("dropped notifications expired", "dropped", a.dropped, "since", elapsed.Round(time.Second).String())
+	a.dropped = 0
 }
 
 // signalStalled sends a failure signal if delivery has kept failing since

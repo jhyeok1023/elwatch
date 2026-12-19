@@ -32,6 +32,11 @@ const (
 	// before a failure is signalled. A single rejected message is no sign
 	// that the channel is broken.
 	droppedFailureAfter = 3
+	// droppedFailureDecay is how long after the last dropped notification the
+	// failure signal stops. Dropped notifications only count while they are
+	// recent, because on a host with few alerts no delivery may come to end
+	// the signal for days, although the channel works.
+	droppedFailureDecay = time.Hour
 	// stalledAfter is how long delivery of one notification must keep failing
 	// before a failure is signalled, so that a brief outage does not cause a
 	// down and up alert pair.
@@ -145,8 +150,10 @@ type Agent struct {
 	lastHeartbeat time.Time
 
 	// dropped counts the notifications given up in a row, since the last
-	// delivered one.
-	dropped int
+	// delivered one, and lastDropped is when the latest of them was given up.
+	// The count expires droppedFailureDecay after lastDropped.
+	dropped     int
+	lastDropped time.Time
 
 	// unsaved is the cursor of the latest processed entry that has not been
 	// saved yet.

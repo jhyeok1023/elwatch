@@ -104,6 +104,7 @@ ping URL은 인증 없이 쓸 수 있는 비밀 값이다. 저장소나 quadlet 
 - 정상 종료할 때는 신호를 보내지 않는다. 재시작은 grace 안에 끝나므로 알림이 오지 않는다.
 - 계획된 점검 전에는 대시보드에서 체크를 pause한다. 점검 뒤 에이전트의 다음 ping이 체크를 up으로 되돌린다.
 - 알림 전송이 첫 실패 후 1분 넘게 막히면 막힌 동안 1분마다 `/fail`을 보낸다. 전송이 복구되면 약 1분 안에 나가는 다음 정기 ping으로 체크가 up으로 돌아온다.
+- Discord가 메시지 자체를 거부해(4xx) 알림 3건을 연속으로 버려도 `/fail`을 1분마다 보낸다 (ADR 0023). 마지막으로 버린 뒤 1시간이 지나거나 알림 전송이 한 번 성공하면 다음 정기 ping으로 체크가 up으로 돌아온다. 1시간 안에 알림을 또 버리면 마지막으로 버린 때부터 1시간을 다시 잰다.
 
 heartbeat는 에이전트의 메인 루프가 돌고 있다는 것만 알린다. journal을 계속 읽고 있다는 뜻은 아니다. 에러 없이 읽기가 멈추면(예: 새로 회전된 journal 파일을 컨테이너가 읽지 못할 때) ping은 계속 나간다. 에이전트 로그에는 처리한 엔트리가 남지 않으므로, 상태 볼륨의 커서 이후 호스트 journal에 엔트리가 쌓여 있는지로 확인한다.
 
@@ -183,7 +184,7 @@ sudo journalctl -u elwatch.service -f
 sudo systemctl restart elwatch.service
 ```
 
-알림 전송이 1분 넘게 막히면 에이전트가 Healthchecks.io에 `/fail`을 보내고, 체크에 연결한 채널로 알림이 온다 (ADR 0010 참고). heartbeat 전송이 실패하면 `send heartbeat failed` 경고가 남는다. 상태 코드 404는 ping URL이 잘못되었다는 뜻이며, 4장의 방법으로 secret을 교체한 뒤 서비스를 재시작한다.
+알림 전송이 1분 넘게 막히거나 알림 3건을 연속으로 버리면 에이전트가 Healthchecks.io에 `/fail`을 보내고, 체크에 연결한 채널로 알림이 온다 (ADR 0010, 0023 참고). 알림을 버렸을 때는 `give up sending notification` 오류가, 1시간이 지나 `/fail`을 멈출 때는 `dropped notifications expired`가 로그에 남는다. heartbeat 전송이 실패하면 `send heartbeat failed` 경고가 남는다. 상태 코드 404는 ping URL이 잘못되었다는 뜻이며, 4장의 방법으로 secret을 교체한 뒤 서비스를 재시작한다.
 
 ## 7. 설계 메모
 

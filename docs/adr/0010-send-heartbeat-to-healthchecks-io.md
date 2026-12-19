@@ -1,6 +1,6 @@
 # 0010. Healthchecks.io로 에이전트 heartbeat 전송
 
-- Status: accepted
+- Status: superseded by 0023
 - Date: 2026-12-17
 
 ## Context
