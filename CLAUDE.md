@@ -6,6 +6,9 @@ RHEL 계열 리눅스 서버에서 동작하는 Go 에이전트.
 
 - SSH 로그인 알림
 - 보안 업데이트(security update) 알림
+- systemd unit 실패 알림
+- restic 백업 결과 및 누락 알림
+- Healthchecks.io heartbeat
 
 ## 작업 범위
 
@@ -34,7 +37,6 @@ RHEL 계열 리눅스 서버에서 동작하는 Go 에이전트.
 
 - Google Go Style Guide와 Go Code Review Comments를 따른다.
 - `gofmt` 적용은 필수.
-- 읽기 쉬운 clean code로 작성한다.
 - 에러는 `%w`로 감싼다.
 
 ## 주석
