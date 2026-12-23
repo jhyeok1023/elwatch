@@ -28,6 +28,7 @@ const ResultSuccess = "success"
 const (
 	maxInvocations  = 16
 	maxReleased     = 32
+	maxAbandoned    = 32
 	invocationIDLen = 32
 	maxResultLen    = 32
 	outputTransport = "stdout"
@@ -107,15 +108,14 @@ type Report struct {
 	Host         string
 	// Result is ResultSuccess or a systemd UNIT_RESULT value. It is empty
 	// for a run that exceeded MaxRunTime; such a run is reported again with
-	// its result if it ends while still buffered. It is also empty for an
-	// interrupted run.
+	// its result when it ends. It is also empty for an interrupted run.
 	Result string
 	// Interrupted reports that the host booted again before the run ended,
 	// so systemd never logged its end.
 	Interrupted bool
-	// HasOutput reports whether restic logged anything during the run. A run
-	// first seen through its end, such as one that failed before restic
-	// started, has none.
+	// HasOutput reports whether restic logged anything during the run, even
+	// if that output has been dropped since. A run first seen through its
+	// end, such as one that failed before restic started, has none.
 	HasOutput     bool
 	Summary       Summary
 	Issues        []string
@@ -134,6 +134,9 @@ type Collector struct {
 	// released holds the IDs of recently reported runs, oldest first, so that
 	// output stored after the report does not start a new run.
 	released []string
+	// abandoned holds the IDs of recent runs whose buffered output Ready
+	// dropped, oldest first, so that their end is still reported.
+	abandoned []string
 	// latest is the newest Realtime of the entries offered to Add.
 	latest time.Time
 	now    func() time.Time
@@ -268,16 +271,20 @@ func (c *Collector) lookup(id, unit string, e journal.Entry) (*run, error) {
 		if len(c.runs) >= maxInvocations {
 			return nil, fmt.Errorf("%w: limit %d", ErrTooManyInvocations, maxInvocations)
 		}
+		// An abandoned run had output and was reported as unfinished.
+		abandoned := slices.Contains(c.abandoned, id)
 		ru = &run{
 			report: Report{
 				InvocationID: id,
 				Unit:         unit,
 				Host:         journal.ValidHost(e.Fields["_HOSTNAME"]),
+				HasOutput:    abandoned,
 				Start:        e.Realtime,
 				End:          e.Realtime,
 			},
 			boot:      e.Fields["_BOOT_ID"],
 			firstSeen: c.now(),
+			overdue:   abandoned,
 		}
 		c.runs[id] = ru
 	case ru.report.Unit != unit:
@@ -370,8 +377,9 @@ func (c *Collector) markFinished(e journal.Entry) error {
 // InvocationID: runs whose end, or interruption, was received at least
 // EndGrace before now, which are removed, and runs that exceeded MaxRunTime
 // without an end, which are reported once as unfinished and kept so that
-// their end is still reported. An unfinished run is dropped without a report
-// once it exceeds twice MaxRunTime.
+// their end is still reported. The output of an unfinished run is dropped
+// without a report once it exceeds twice MaxRunTime. Later entries of that run
+// are collected again, so its end is reported with the output that followed.
 func (c *Collector) Ready(now time.Time) []Report {
 	var out []Report
 	for id, ru := range c.runs {
@@ -384,7 +392,7 @@ func (c *Collector) Ready(now time.Time) []Report {
 			}
 		// Subtracting instead of doubling MaxRunTime cannot overflow.
 		case age-c.cfg.MaxRunTime > c.cfg.MaxRunTime:
-			c.release(id)
+			c.abandon(id)
 		case !ru.overdue && age > c.cfg.MaxRunTime:
 			ru.overdue = true
 			out = append(out, ru.report)
@@ -412,6 +420,22 @@ func (c *Collector) release(id string) {
 	}
 	c.released = append(c.released, id)
 }
+
+// abandon drops the buffered output of the run of id and remembers that the
+// run has not ended.
+func (c *Collector) abandon(id string) {
+	delete(c.runs, id)
+	if slices.Contains(c.abandoned, id) {
+		return
+	}
+	if len(c.abandoned) == maxAbandoned {
+		c.abandoned = c.abandoned[1:]
+	}
+	c.abandoned = append(c.abandoned, id)
+}
+
+// Units returns the systemd unit names whose output is collected.
+func (c *Collector) Units() []string { return slices.Clone(c.cfg.Units) }
 
 // ExtendIdle postpones the expiry and the end grace of all buffered runs by
 // d. Callers use it to exclude time during which they could not pass entries

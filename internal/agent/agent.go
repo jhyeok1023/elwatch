@@ -97,7 +97,7 @@ func WithSleep(sleep func(ctx context.Context, d time.Duration) error) Option {
 // fails again within unitFailureInterval of its last notified failure is not
 // notified again. A report that lists the same packages as the last delivered
 // one is skipped until a weekly reminder is due. A missing restic backup is
-// notified once per period without a snapshot.
+// notified once per unit and period without a snapshot.
 //
 // Delivery is at-least-once. The cursor is saved only after an entry has been
 // processed and no dnf or restic run is buffered, because a buffered run would
@@ -130,8 +130,9 @@ type Agent struct {
 	backupStore BackupStore
 	staleAfter  time.Duration
 
-	// lastBackup is the newest restic backup, or when watching began.
-	lastBackup state.Backup
+	// lastBackups maps each backup unit to its newest restic backup, or to
+	// when watching it began.
+	lastBackups map[string]state.Backup
 
 	// unresumed is set when reading did not resume from a saved cursor.
 	unresumed bool
@@ -193,7 +194,7 @@ type nextResult struct {
 // returns only after the goroutine reading the source has exited.
 func (a *Agent) Run(ctx context.Context) error {
 	a.loadNotice()
-	a.loadBackup()
+	a.loadBackups()
 
 	ctx, cancel := context.WithCancel(ctx)
 	results := make(chan nextResult)
