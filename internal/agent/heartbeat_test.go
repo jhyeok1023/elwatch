@@ -311,3 +311,172 @@ func TestHeartbeatSingleDropSendsNoFail(t *testing.T) {
 		stop()
 	})
 }
+
+// dropMessages gives up n notifications in a row at the harness clock.
+func dropMessages(t *testing.T, h *harness, n int) {
+	t.Helper()
+	h.notifier.failures = slices.Repeat([]error{&discord.StatusError{StatusCode: 400}}, n*maxAttempts)
+	for range n {
+		if h.agent.send(context.Background(), notify.Message{Title: "t"}) {
+			t.Fatal("send delivered a message that was rejected")
+		}
+	}
+}
+
+// tickAt moves the harness clock to offset and runs one heartbeat tick. It
+// returns the kind of the beat sent, or "" if none was due.
+func tickAt(h *harness, hb *fakeHeartbeat, offset time.Duration) string {
+	h.setOffset(offset)
+	before := len(hb.Beats())
+	h.agent.tickHeartbeat(context.Background())
+	if got := hb.Beats(); len(got) > before {
+		return got[len(got)-1].kind
+	}
+	return ""
+}
+
+func newDecayHarness(t *testing.T) (*harness, *fakeHeartbeat) {
+	t.Helper()
+	hb := &fakeHeartbeat{}
+	return newHarness(t, nil, WithHeartbeat(hb)), hb
+}
+
+func TestHeartbeatFailDecaysAfterLastDrop(t *testing.T) {
+	var entries []journal.Entry
+	for _, c := range []string{"c1", "c2", "c3"} {
+		entries = append(entries, sshEntry(c, "Accepted publickey for alice from 192.0.2.7 port 1 ssh2"))
+	}
+	synctest.Test(t, func(t *testing.T) {
+		h, hb := newHeartbeatHarness(t, entries)
+		var lastDrop time.Time
+		h.agent.notifier = notifierFunc(func(context.Context, notify.Message) error {
+			lastDrop = time.Now()
+			return &discord.StatusError{StatusCode: 400}
+		})
+		stop := h.start(t)
+		time.Sleep(2*time.Hour + 10*time.Minute)
+		synctest.Wait()
+
+		got := hb.Beats()
+		release := lastDrop.Add(droppedFailureDecay)
+		var fails, pings int
+		for _, b := range got {
+			switch {
+			case b.kind == "fail" && b.at.Before(release):
+				fails++
+			case b.kind == "ping" && !b.at.Before(release):
+				pings++
+			default:
+				t.Errorf("%s at %v after the last drop, want fail before %v and ping after", b.kind, b.at.Sub(lastDrop), droppedFailureDecay)
+			}
+		}
+		if fails == 0 || pings == 0 {
+			t.Errorf("kinds = %v, want fails and then pings", kinds(got))
+		}
+		if first := slices.IndexFunc(got, func(b beat) bool { return b.kind == "ping" }); first >= 0 {
+			if d := got[first].at.Sub(release); d > heartbeatInterval+defaultTickInterval {
+				t.Errorf("first ping %v after the decay, want within %v", d, heartbeatInterval+defaultTickInterval)
+			}
+		}
+		if logs := h.logs.String(); !strings.Contains(logs, "level=INFO") || !strings.Contains(logs, "dropped notifications expired") {
+			t.Errorf("logs do not report the decay:\n%s", logs)
+		}
+		checkSpacing(t, got)
+		stop()
+	})
+}
+
+func TestDroppedFailureDecayBoundary(t *testing.T) {
+	for _, tt := range []struct {
+		at   time.Duration
+		want string
+	}{
+		{heartbeatInterval, "fail"},
+		{droppedFailureDecay - time.Minute, "fail"},
+		{droppedFailureDecay - time.Second, "fail"},
+		{droppedFailureDecay, "ping"},
+	} {
+		t.Run(tt.at.String(), func(t *testing.T) {
+			h, hb := newDecayHarness(t)
+			dropMessages(t, h, droppedFailureAfter)
+			if got := tickAt(h, hb, tt.at); got != tt.want {
+				t.Errorf("beat = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDroppedFailureDecayCountsFromLastDrop(t *testing.T) {
+	h, hb := newDecayHarness(t)
+	dropMessages(t, h, droppedFailureAfter)
+	if got := tickAt(h, hb, heartbeatInterval); got != "fail" {
+		t.Fatalf("beat = %q, want fail", got)
+	}
+
+	// Another drop 50 minutes in extends the period to an hour after it.
+	h.setOffset(50 * time.Minute)
+	dropMessages(t, h, 1)
+	steps := []struct {
+		at   time.Duration
+		want string
+	}{
+		{droppedFailureDecay + 10*time.Minute, "fail"},
+		{50*time.Minute + droppedFailureDecay - heartbeatInterval, "fail"},
+		{50*time.Minute + droppedFailureDecay, "ping"},
+	}
+	for _, s := range steps {
+		if got := tickAt(h, hb, s.at); got != s.want {
+			t.Errorf("beat at %v = %q, want %q", s.at, got, s.want)
+		}
+	}
+}
+
+func TestDroppedBelowThresholdDoesNotAddUpAfterDecay(t *testing.T) {
+	h, hb := newDecayHarness(t)
+	dropMessages(t, h, droppedFailureAfter-1)
+	h.setOffset(droppedFailureDecay)
+	dropMessages(t, h, 1)
+	if got := tickAt(h, hb, droppedFailureDecay+heartbeatInterval); got != "ping" {
+		t.Errorf("beat = %q, want ping: drops an hour apart are not in a row", got)
+	}
+}
+
+func TestDroppedFailureEndsAtOnceOnDelivery(t *testing.T) {
+	h, hb := newDecayHarness(t)
+	dropMessages(t, h, droppedFailureAfter)
+	if got := tickAt(h, hb, heartbeatInterval); got != "fail" {
+		t.Fatalf("beat = %q, want fail", got)
+	}
+	h.setOffset(10 * time.Minute)
+	if !h.agent.send(context.Background(), notify.Message{Title: "t"}) {
+		t.Fatal("send did not deliver")
+	}
+	if got := tickAt(h, hb, 10*time.Minute+heartbeatInterval); got != "ping" {
+		t.Errorf("beat = %q, want ping right after a delivery", got)
+	}
+}
+
+func TestDroppedFailureIgnoresClockSetBack(t *testing.T) {
+	h, hb := newDecayHarness(t)
+	h.setOffset(3 * time.Hour)
+	dropMessages(t, h, droppedFailureAfter)
+	// Forget the heartbeat sent by the third drop, which a clock set back
+	// also holds up, so that only the expiry of the drops is tested.
+	h.agent.lastHeartbeat = time.Time{}
+
+	// A last drop later than now is not trusted: the period is measured
+	// again from now, so that it neither ends at once nor lasts longer.
+	steps := []struct {
+		at   time.Duration
+		want string
+	}{
+		{time.Hour, "fail"},
+		{time.Hour + droppedFailureDecay - heartbeatInterval, "fail"},
+		{time.Hour + droppedFailureDecay, "ping"},
+	}
+	for _, s := range steps {
+		if got := tickAt(h, hb, s.at); got != s.want {
+			t.Errorf("beat at %v = %q, want %q", s.at, got, s.want)
+		}
+	}
+}
