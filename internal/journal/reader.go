@@ -26,6 +26,9 @@ var ErrInvalidCursor = errors.New("journal: invalid cursor")
 type Reader struct {
 	j *sdjournal.Journal
 
+	// tail is the cursor of the entry that seekEnd stopped at.
+	tail string
+
 	caughtUp     chan struct{}
 	caughtUpOnce sync.Once
 }
@@ -118,7 +121,7 @@ func (r *Reader) Seek(cursor string) error {
 	}
 	// The cursor entry is gone, so the entry we landed on is unprocessed.
 	// Step back so that Next returns it.
-	if err := r.stepBack(); err != nil {
+	if _, err := r.stepBack(); err != nil {
 		return fmt.Errorf("journal: step back from cursor: %w", err)
 	}
 	return nil
@@ -130,24 +133,37 @@ func (r *Reader) seekEnd() error {
 	if err := r.j.SeekTail(); err != nil {
 		return fmt.Errorf("journal: seek to tail: %w", err)
 	}
-	if err := r.stepBack(); err != nil {
+	onEntry, err := r.stepBack()
+	if err != nil {
 		return fmt.Errorf("journal: step back from tail: %w", err)
+	}
+	r.tail = ""
+	if !onEntry {
+		return nil
+	}
+	if r.tail, err = r.j.GetCursor(); err != nil {
+		return fmt.Errorf("journal: get cursor of tail: %w", err)
 	}
 	return nil
 }
 
+// Tail returns the cursor of the last matching entry that existed when Seek was
+// called with an empty cursor. Seeking to it later resumes at the same place.
+// It is empty if there was no such entry.
+func (r *Reader) Tail() string { return r.tail }
+
 // stepBack moves to the previous matching entry, or to the head of the journal
-// if there is none. Previous alone does not move in that case, and the next
-// entry would be skipped.
-func (r *Reader) stepBack() error {
+// if there is none, and reports whether there was one. Previous alone does not
+// move in that case, and the next entry would be skipped.
+func (r *Reader) stepBack() (onEntry bool, err error) {
 	n, err := r.j.Previous()
 	if err != nil {
-		return err
+		return false, err
 	}
 	if n == 0 {
-		return r.j.SeekHead()
+		return false, r.j.SeekHead()
 	}
-	return nil
+	return true, nil
 }
 
 // Next returns the next matching entry. It blocks until an entry is available

@@ -125,15 +125,22 @@ func checkHarmless(lines []string) error {
 }
 
 // parseRow parses the fields of a table row: name, arch, version, repo and
-// a size that may be one or two fields, such as "1.5 M".
+// a size that may be one or two fields, such as "1.5 M". Errors leave out the
+// row itself, which may be a dnf error that quotes a URL with credentials.
 func parseRow(section string, f []string) (Package, error) {
 	if len(f) < 5 || len(f) > 6 {
 		return Package{}, fmt.Errorf("%w: row has %d fields", ErrUnexpectedFormat, len(f))
 	}
 	p := Package{Section: section, Name: f[0], Arch: f[1], Version: f[2], Repo: f[3]}
-	if !nameRE.MatchString(p.Name) || !archRE.MatchString(p.Arch) ||
-		!versionRE.MatchString(p.Version) || !repoRE.MatchString(p.Repo) {
-		return Package{}, fmt.Errorf("%w: invalid row %q", ErrUnexpectedFormat, strings.Join(f, " "))
+	switch {
+	case !nameRE.MatchString(p.Name):
+		return Package{}, fmt.Errorf("%w: invalid name in row", ErrUnexpectedFormat)
+	case !archRE.MatchString(p.Arch):
+		return Package{}, fmt.Errorf("%w: invalid arch in row", ErrUnexpectedFormat)
+	case !versionRE.MatchString(p.Version):
+		return Package{}, fmt.Errorf("%w: invalid version in row", ErrUnexpectedFormat)
+	case !repoRE.MatchString(p.Repo):
+		return Package{}, fmt.Errorf("%w: invalid repo in row", ErrUnexpectedFormat)
 	}
 	return p, nil
 }

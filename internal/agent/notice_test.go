@@ -41,7 +41,8 @@ func replaceAll(lines []string, old, new string) []string {
 func runEntries(runs []dailyRun) []journal.Entry {
 	var out []journal.Entry
 	for i, r := range runs {
-		id := fmt.Sprintf("%032x", i+1)
+		// The time keeps the IDs of separate runEntries calls apart.
+		id := fmt.Sprintf("%016x%016x", uint64(r.after), i+1)
 		for _, l := range r.lines {
 			e := dnfEntry(fmt.Sprintf("r%d", i), l)
 			e.Fields["_SYSTEMD_INVOCATION_ID"] = id
@@ -55,12 +56,18 @@ func runEntries(runs []dailyRun) []journal.Entry {
 	return out
 }
 
-// runAll processes runs to the end and returns the number of messages.
+// runAll processes runs to the end and returns the number of messages. A
+// report that is not notified leaves its cursor to the tick.
 func (h *harness) runAll(t *testing.T, runs []dailyRun) int {
 	t.Helper()
 	h.src.entries = runEntries(runs)
-	want := len(h.store.Saved()) + len(runs)
-	h.run(t, func() bool { return len(h.store.Saved()) == want })
+	h.agent.tickInterval = time.Millisecond
+	before := len(h.store.Saved())
+	last := fmt.Sprintf("fin%d", len(runs)-1)
+	h.run(t, func() bool {
+		saved := h.store.Saved()
+		return len(saved) > before && saved[len(saved)-1] == last
+	})
 	return len(h.notifier.Messages())
 }
 

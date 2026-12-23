@@ -249,8 +249,8 @@ func TestOverdueRunReportedTwice(t *testing.T) {
 	if len(rs) != 1 || rs[0].Result != "" {
 		t.Fatalf("Ready after MaxRunTime = %+v, want one unfinished report", rs)
 	}
-	if c.Len() != 0 {
-		t.Errorf("Len = %d after the overdue report, want 0 so the cursor moves on", c.Len())
+	if c.Len() != 1 {
+		t.Errorf("Len = %d after the overdue report, want 1 so the cursor is held", c.Len())
 	}
 	if rs := c.Ready(overdue.Add(time.Hour)); len(rs) != 0 {
 		t.Errorf("Ready again = %+v, want the overdue run reported once", rs)
@@ -266,20 +266,83 @@ func TestOverdueRunReportedTwice(t *testing.T) {
 	}
 }
 
-func TestOverdueRunDropped(t *testing.T) {
+func TestAbandonedRunReportedAtEnd(t *testing.T) {
+	tests := []struct {
+		name         string
+		late         []string
+		result       string
+		wantSnapshot string
+	}{
+		{"summary and end", backupFirstRun[1:], ResultSuccess, "50dd7c39"},
+		{"end without output", nil, "signal", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newCollector(t)
+			if _, err := c.Add(outputEntry(invID, "x")); err != nil {
+				t.Fatalf("Add: %v", err)
+			}
+			if rs := c.Ready(t0.Add(49 * time.Hour)); len(rs) != 1 {
+				t.Fatalf("Ready = %d reports, want the overdue report", len(rs))
+			}
+			if rs := c.Ready(t0.Add(97 * time.Hour)); len(rs) != 0 {
+				t.Errorf("Ready = %+v, want the output dropped silently", rs)
+			}
+			if len(c.runs) != 0 {
+				t.Errorf("%d runs buffered, want the abandoned run dropped", len(c.runs))
+			}
+
+			end := t0.Add(100 * time.Hour)
+			c.now = func() time.Time { return end }
+			for _, l := range tt.late {
+				e := outputEntry(invID, l)
+				e.Realtime = end
+				if _, err := c.Add(e); err != nil {
+					t.Fatalf("Add(%q): %v", l, err)
+				}
+			}
+			if _, err := c.Add(endEntry(invID, tt.result, end)); err != nil {
+				t.Fatalf("Add(end): %v", err)
+			}
+			rs := c.Ready(end.Add(time.Minute))
+			if len(rs) != 1 {
+				t.Fatalf("Ready after the end = %+v, want one report", rs)
+			}
+			if r := rs[0]; r.Result != tt.result || r.Summary.Snapshot != tt.wantSnapshot || !r.HasOutput || len(r.Issues) != 0 {
+				t.Errorf("report = %+v, want result %q and snapshot %q", r, tt.result, tt.wantSnapshot)
+			}
+			if _, err := c.Add(outputEntry(invID, "late")); err != nil || c.Len() != 0 {
+				t.Errorf("Add after report: %v, Len %d; want ignored", err, c.Len())
+			}
+		})
+	}
+}
+
+func TestAbandonedRunOverdueReportedOnce(t *testing.T) {
 	c := newCollector(t)
 	if _, err := c.Add(outputEntry(invID, "x")); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
 	c.Ready(t0.Add(49 * time.Hour))
-	if rs := c.Ready(t0.Add(97 * time.Hour)); len(rs) != 0 {
-		t.Errorf("Ready = %+v, want the abandoned run dropped silently", rs)
+	if rs := c.Ready(t0.Add(95 * time.Hour)); len(rs) != 0 || c.Len() != 1 {
+		t.Errorf("Ready = %+v, Len %d before twice MaxRunTime; want the run still held", rs, c.Len())
 	}
-	if _, err := c.Add(endEntry(invID, ResultSuccess, t0)); err != nil {
+	if rs := c.Ready(t0.Add(97 * time.Hour)); len(rs) != 0 || c.Len() != 0 {
+		t.Errorf("Ready = %+v, Len %d after twice MaxRunTime; want the run dropped so the cursor moves on", rs, c.Len())
+	}
+
+	at := t0.Add(100 * time.Hour)
+	c.now = func() time.Time { return at }
+	e := outputEntry(invID, "error: open /srv/x: permission denied")
+	e.Realtime = at
+	if _, err := c.Add(e); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
-	if c.Len() != 0 {
-		t.Errorf("Len = %d, want a late end of a dropped run ignored", c.Len())
+	if c.Len() != 1 {
+		t.Errorf("Len = %d, want the resumed run to hold the cursor", c.Len())
+	}
+	if rs := c.Ready(at.Add(49 * time.Hour)); len(rs) != 0 {
+		t.Errorf("Ready = %+v, want no second overdue report", rs)
 	}
 }
 
@@ -430,6 +493,56 @@ func TestTooManyInvocations(t *testing.T) {
 	}
 }
 
+func TestBacklogBeyondCapReported(t *testing.T) {
+	const runs = maxInvocations + 4
+	c := newCollector(t)
+	var got []string
+	for i := range runs {
+		id, at := fmt.Sprintf("%032x", i+1), t0.Add(time.Duration(i)*time.Hour)
+		out := outputEntry(id, "snapshot 50dd7c39 saved")
+		out.Realtime = at
+		for _, e := range []journal.Entry{out, endEntry(id, ResultSuccess, at.Add(time.Minute))} {
+			if _, err := c.Add(e); err != nil {
+				t.Fatalf("Add(run %d): %v", i, err)
+			}
+			for _, r := range c.Ready(t0) {
+				got = append(got, r.InvocationID)
+			}
+		}
+	}
+	for _, r := range c.Ready(afterGrace) {
+		got = append(got, r.InvocationID)
+	}
+	if len(got) != runs {
+		t.Fatalf("%d runs reported, want %d", len(got), runs)
+	}
+	for i, id := range got {
+		if want := fmt.Sprintf("%032x", i+1); id != want {
+			t.Errorf("report %d = %s, want %s", i, id, want)
+		}
+	}
+}
+
+func TestEnding(t *testing.T) {
+	c := newCollector(t)
+	if _, err := c.Add(outputEntry(invID, "x")); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if c.Ending(unit) {
+		t.Error("Ending = true for a run in progress")
+	}
+	if _, err := c.Add(endEntry(invID, ResultSuccess, t0)); err != nil {
+		t.Fatalf("Add(end): %v", err)
+	}
+	if !c.Ending(unit) || c.Ending("other.service") {
+		t.Error("Ending does not report just the unit whose run ended")
+	}
+	readyOne(t, c)
+	if c.Ending(unit) {
+		t.Error("Ending = true after the report")
+	}
+}
+
 func TestSanitizedIssue(t *testing.T) {
 	c := newCollector(t)
 	addAll(t, c, []string{"error: open /srv/\x1b[31mx: permission denied"}, "exit-code")
@@ -555,8 +668,8 @@ func TestOverdueByJournalTime(t *testing.T) {
 	if rs := c.Ready(t0); len(rs) != 1 || rs[0].Result != "" {
 		t.Errorf("Ready = %+v, want one unfinished report", rs)
 	}
-	if c.Len() != 0 {
-		t.Errorf("Len = %d, want the overdue run to release the cursor", c.Len())
+	if c.Len() != 1 {
+		t.Errorf("Len = %d, want the overdue run to keep holding the cursor", c.Len())
 	}
 }
 
@@ -639,7 +752,7 @@ func TestIssuesKeepFinalFatal(t *testing.T) {
 	}
 }
 
-func TestOverdueRunCountedAgainOnOutput(t *testing.T) {
+func TestOverdueRunHeldOnOutput(t *testing.T) {
 	c := newCollector(t)
 	if _, err := c.Add(outputEntry(invID, "using parent snapshot 189a4eca")); err != nil {
 		t.Fatalf("Add: %v", err)
@@ -647,9 +760,6 @@ func TestOverdueRunCountedAgainOnOutput(t *testing.T) {
 	overdue := t0.Add(48*time.Hour + time.Second)
 	if rs := c.Ready(overdue); len(rs) != 1 {
 		t.Fatalf("Ready = %d reports, want the overdue report", len(rs))
-	}
-	if c.Len() != 0 {
-		t.Fatalf("Len = %d, want 0 after the overdue report", c.Len())
 	}
 	if _, err := c.Add(outputEntry(invID, "snapshot 50dd7c39 saved")); err != nil {
 		t.Fatalf("Add: %v", err)

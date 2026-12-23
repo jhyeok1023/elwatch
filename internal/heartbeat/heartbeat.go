@@ -14,8 +14,21 @@ import (
 
 const (
 	defaultTimeout = 10 * time.Second
-	maxDrainBytes  = 4 << 10
+	maxBodyBytes   = 4 << 10
+
+	// Healthchecks.io answers 200 even to a ping it does not record. Only the
+	// body tells the difference.
+	acceptedBody = "OK"
+	notFoundBody = "OK (not found)"
 )
+
+// ErrCheckNotFound reports that no check matches the ping URL.
+var ErrCheckNotFound = errors.New("heartbeat: check not found")
+
+// ErrPingIgnored reports that the service answered the ping but did not confirm
+// that it was recorded, as when it is rate limited. The response body is
+// intentionally omitted.
+var ErrPingIgnored = errors.New("heartbeat: ping was not accepted")
 
 // StatusError reports an unexpected HTTP status from the ping endpoint. The
 // response body is intentionally omitted.
@@ -64,14 +77,15 @@ func New(pingURL string, opts ...Option) (*Client, error) {
 	return c, nil
 }
 
-// Ping reports that the agent is healthy. It does not retry; any status other
-// than 200 is returned as a *StatusError.
+// Ping reports that the agent is healthy. It does not retry. Any status other
+// than 200 is returned as a *StatusError, and a ping that the service did not
+// record as ErrCheckNotFound or ErrPingIgnored.
 func (c *Client) Ping(ctx context.Context) error {
 	return c.post(ctx, c.pingURL)
 }
 
-// Fail reports that the agent is running but failing. It does not retry; any
-// status other than 200 is returned as a *StatusError.
+// Fail reports that the agent is running but failing. It returns the same
+// errors as Ping.
 func (c *Client) Fail(ctx context.Context) error {
 	u := *c.pingURL
 	u.Path = strings.TrimSuffix(u.Path, "/") + "/fail"
@@ -91,13 +105,23 @@ func (c *Client) post(ctx context.Context, u *url.URL) error {
 		return fmt.Errorf("heartbeat: send request: %w", scrubURL(err))
 	}
 	defer resp.Body.Close()
-	// Draining lets the connection be reused.
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
+	// Reading the body of any response lets the connection be reused.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
 
 	if resp.StatusCode != http.StatusOK {
 		return &StatusError{StatusCode: resp.StatusCode}
 	}
-	return nil
+	if err != nil {
+		return fmt.Errorf("heartbeat: read response: %w", scrubURL(err))
+	}
+	switch strings.TrimSpace(string(body)) {
+	case acceptedBody:
+		return nil
+	case notFoundBody:
+		return ErrCheckNotFound
+	default:
+		return ErrPingIgnored
+	}
 }
 
 // noRedirect stops redirects so that the secret ping URL is never followed to

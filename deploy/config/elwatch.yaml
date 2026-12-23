@@ -46,7 +46,7 @@ spec:
 # Uncomment them on hosts that run restic, with the names of their units.
 #
 # ResticBackupAlert notifies every restic backup run, a run still going after
-# maxRunTime, and a missing backup once no snapshot has been saved for
+# maxRunTime, and a missing backup once a unit has saved no snapshot for
 # staleAfter.
 # ---
 # apiVersion: elwatch/v1alpha1

@@ -14,12 +14,12 @@ import (
 
 const (
 	backupFile    = "restic-backup"
-	maxBackupSize = 1 << 10
+	maxBackupSize = 1 << 20
 	maxSnapshotID = 64
 )
 
-// Backup records the newest restic backup that produced a snapshot. The zero
-// Backup means that none is on record.
+// Backup records the newest restic backup of a unit that produced a snapshot.
+// The zero Backup means that none is on record.
 type Backup struct {
 	// Since is when the newest snapshot was saved or, if Snapshot is empty,
 	// when the agent began to watch backups. Staleness is measured from it.
@@ -33,47 +33,91 @@ type Backup struct {
 	Stale bool `json:"stale,omitempty"`
 }
 
-// LoadBackup returns the stored backup record, or the zero Backup if none has
-// been saved. It returns an error wrapping ErrCorrupt if the stored content is
-// invalid.
-func (s *FileStore) LoadBackup() (Backup, error) {
+// storedBackups is the content of the backup file. Files written before
+// backups were recorded per unit hold a single Backup instead of Units.
+type storedBackups struct {
+	Units map[string]Backup `json:"units"`
+	Backup
+}
+
+// LoadBackups returns the stored backup record of each of units that has one.
+// It returns an error wrapping ErrCorrupt if the stored content is invalid.
+//
+// A file from before backups were recorded per unit does not name the unit of
+// its record. The record then applies to every unit, without its snapshot
+// unless there is only one unit it can belong to.
+func (s *FileStore) LoadBackups(units []string) (map[string]Backup, error) {
 	f, err := os.Open(filepath.Join(s.dir, backupFile))
 	if errors.Is(err, os.ErrNotExist) {
-		return Backup{}, nil
+		return nil, nil
 	}
 	if err != nil {
-		return Backup{}, fmt.Errorf("state: load backup: %w", err)
+		return nil, fmt.Errorf("state: load backups: %w", err)
 	}
 	defer f.Close()
 
 	b, err := io.ReadAll(io.LimitReader(f, maxBackupSize+1))
 	if err != nil {
-		return Backup{}, fmt.Errorf("state: load backup: %w", err)
+		return nil, fmt.Errorf("state: load backups: %w", err)
 	}
 	if len(b) > maxBackupSize {
-		return Backup{}, fmt.Errorf("%w: backup record longer than %d bytes", ErrCorrupt, maxBackupSize)
+		return nil, fmt.Errorf("%w: backup records longer than %d bytes", ErrCorrupt, maxBackupSize)
 	}
-	var r Backup
-	if err := json.Unmarshal(b, &r); err != nil {
-		return Backup{}, fmt.Errorf("%w: decode backup record: %w", ErrCorrupt, err)
+	var stored storedBackups
+	if err := json.Unmarshal(b, &stored); err != nil {
+		return nil, fmt.Errorf("%w: decode backup records: %w", ErrCorrupt, err)
 	}
-	if err := validateBackup(r); err != nil {
-		return Backup{}, err
+	records := make(map[string]Backup, len(units))
+	if stored.Units == nil {
+		r := stored.Backup
+		if err := validateBackup(r); err != nil {
+			return nil, err
+		}
+		if r == (Backup{}) {
+			return nil, nil
+		}
+		if len(units) > 1 {
+			r.Snapshot = ""
+		}
+		for _, u := range units {
+			records[u] = r
+		}
+		return records, nil
 	}
-	return r, nil
+	if err := validateBackups(stored.Units); err != nil {
+		return nil, err
+	}
+	for _, u := range units {
+		if r, ok := stored.Units[u]; ok {
+			records[u] = r
+		}
+	}
+	return records, nil
 }
 
-// SaveBackup atomically replaces the stored backup record.
-func (s *FileStore) SaveBackup(r Backup) error {
-	if err := validateBackup(r); err != nil {
+// SaveBackups atomically replaces the stored backup records with records,
+// which are keyed by unit name.
+func (s *FileStore) SaveBackups(records map[string]Backup) error {
+	if err := validateBackups(records); err != nil {
 		return err
 	}
-	b, err := json.Marshal(r)
+	b, err := json.Marshal(struct {
+		Units map[string]Backup `json:"units"`
+	}{records})
 	if err != nil {
-		return fmt.Errorf("state: encode backup record: %w", err)
+		return fmt.Errorf("state: encode backup records: %w", err)
 	}
 	if err := s.writeFile(backupFile, b); err != nil {
-		return fmt.Errorf("state: save backup record: %w", err)
+		return fmt.Errorf("state: save backup records: %w", err)
+	}
+	return nil
+}
+
+func validateBackups(records map[string]Backup) error {
+	for _, r := range records {
+		if err := validateBackup(r); err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -32,6 +32,11 @@ const (
 	// before a failure is signalled. A single rejected message is no sign
 	// that the channel is broken.
 	droppedFailureAfter = 3
+	// droppedFailureDecay is how long after the last dropped notification the
+	// failure signal stops. Dropped notifications only count while they are
+	// recent, because on a host with few alerts no delivery may come to end
+	// the signal for days, although the channel works.
+	droppedFailureDecay = time.Hour
 	// stalledAfter is how long delivery of one notification must keep failing
 	// before a failure is signalled, so that a brief outage does not cause a
 	// down and up alert pair.
@@ -97,14 +102,22 @@ func WithSleep(sleep func(ctx context.Context, d time.Duration) error) Option {
 // fails again within unitFailureInterval of its last notified failure is not
 // notified again. A report that lists the same packages as the last delivered
 // one is skipped until a weekly reminder is due. A missing restic backup is
-// notified once per period without a snapshot.
+// notified once per unit and period without a snapshot.
 //
 // Delivery is at-least-once. The cursor is saved only after an entry has been
 // processed and no dnf or restic run is buffered, because a buffered run would
-// be lost if the agent restarted from a later cursor. While a run is buffered
-// the cursor stays behind, so a restart re-reads entries that were already
-// notified and may send duplicate notifications. A restic backup can stay
-// buffered for as long as it runs.
+// be lost if the agent restarted from a later cursor. It is saved at once
+// after an entry for which a notification was attempted, whether delivered or
+// given up, so that a restart does not repeat it. After any other entry it is
+// saved on the next tick, so that a flood of entries that need no notification
+// does not cost a disk sync each. A restart then re-reads at most one tick of
+// such entries; this repeats no notification, except that a unit failure
+// suppressed within that time may be notified, because the suppression is not
+// kept across restarts. While a run is buffered the cursor stays behind, so a
+// restart re-reads entries that were already notified and may send duplicate
+// notifications. A restic backup can stay buffered for as long as it runs, and
+// for up to twice its maxRunTime if it never ends, even after it was reported
+// as unfinished.
 //
 // A notification that cannot be delivered is retried until it succeeds or the
 // agent stops, and holds back both the cursor and all later notifications.
@@ -130,8 +143,9 @@ type Agent struct {
 	backupStore BackupStore
 	staleAfter  time.Duration
 
-	// lastBackup is the newest restic backup, or when watching began.
-	lastBackup state.Backup
+	// lastBackups maps each backup unit to its newest restic backup, or to
+	// when watching it began.
+	lastBackups map[string]state.Backup
 
 	// unresumed is set when reading did not resume from a saved cursor.
 	unresumed bool
@@ -144,12 +158,18 @@ type Agent struct {
 	lastHeartbeat time.Time
 
 	// dropped counts the notifications given up in a row, since the last
-	// delivered one.
-	dropped int
+	// delivered one, and lastDropped is when the latest of them was given up.
+	// The count expires droppedFailureDecay after lastDropped.
+	dropped     int
+	lastDropped time.Time
 
-	// unsaved is the cursor of the latest processed entry that has not been
-	// saved yet.
+	// unsaved is the cursor of the latest processed entry, or of the entry
+	// before the first one, that has not been saved yet.
 	unsaved string
+
+	// attempted is set by send. handle clears it before each entry, to tell
+	// whether the entry caused a notification attempt.
+	attempted bool
 
 	// lastNotice is the last delivered update notice. It is kept in memory so
 	// that a failing store does not bring back daily repeats.
@@ -193,7 +213,10 @@ type nextResult struct {
 // returns only after the goroutine reading the source has exited.
 func (a *Agent) Run(ctx context.Context) error {
 	a.loadNotice()
-	a.loadBackup()
+	a.loadBackups()
+	// The records above must be measured from now before a saved cursor makes
+	// the next start look resumed.
+	a.saveCursor()
 
 	ctx, cancel := context.WithCancel(ctx)
 	results := make(chan nextResult)
@@ -254,7 +277,10 @@ func (a *Agent) read(ctx context.Context, out chan<- nextResult) {
 	}
 }
 
+// handle processes e. The cursor is saved at once only if a notification was
+// attempted meanwhile, because replaying such an entry would notify it again.
 func (a *Agent) handle(ctx context.Context, e journal.Entry) {
+	a.attempted = false
 	a.handleSSH(ctx, e)
 	a.handleUnitFailure(ctx, e)
 	a.addUpdate(e)
@@ -267,7 +293,9 @@ func (a *Agent) handle(ctx context.Context, e journal.Entry) {
 	if e.Cursor != "" {
 		a.unsaved = e.Cursor
 	}
-	a.saveCursor()
+	if a.attempted {
+		a.saveCursor()
+	}
 }
 
 func (a *Agent) handleSSH(ctx context.Context, e journal.Entry) {
@@ -426,7 +454,7 @@ func (a *Agent) recordNotice(n state.Notice) {
 
 // saveCursor saves the unsaved cursor unless a run is buffered. Failures are
 // logged because the agent can keep running; the cost is a replay after a
-// restart.
+// restart. The unsaved cursor is retried on the next tick.
 func (a *Agent) saveCursor() {
 	if a.unsaved == "" || a.buffered() {
 		return

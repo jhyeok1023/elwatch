@@ -199,6 +199,31 @@ func TestParse(t *testing.T) {
 			entry:   entry("Accepted magic for alice from 192.0.2.1 port 22 ssh2"),
 			wantErr: ErrMalformed,
 		},
+		{
+			name:    "unknown accepted line",
+			entry:   entry("Accepted something else entirely"),
+			wantErr: ErrMalformed,
+		},
+		{
+			name:    "verbose key line with a newline",
+			entry:   entry("Accepted key ED25519 " + testFP + " found at /a:1\n@everyone"),
+			wantErr: ErrMalformed,
+		},
+		{
+			name:    "verbose key line without location",
+			entry:   entry("Accepted key ED25519 " + testFP),
+			wantErr: ErrMalformed,
+		},
+		{
+			name:    "login line is not skipped as verbose output",
+			entry:   entry("Accepted publickey for alice from 192.0.2.1 port 22 ssh2 found at x"),
+			wantErr: ErrMalformed,
+		},
+		{
+			name:    "untrusted verbose key line",
+			entry:   with(entry("Accepted key ED25519 "+testFP+" found at /a:1"), "_UID", "1000"),
+			wantErr: ErrUntrustedSource,
+		},
 	}
 
 	p := NewParser(DefaultConfig())
@@ -304,6 +329,31 @@ func TestParseHost(t *testing.T) {
 			}
 			if ev.Host != tt.want {
 				t.Errorf("Host = %q, want %q", ev.Host, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseVerboseNonLogin(t *testing.T) {
+	// Formats taken from the verbose() calls in OpenSSH 9.6p1:
+	// auth2-pubkeyfile.c, auth2-pubkey.c and auth2-hostbased.c.
+	tests := []struct{ name, msg string }{
+		{"key", "Accepted key ED25519 " + testFP + " found at /home/alice/.ssh/authorized_keys:1"},
+		{"key with spaces in path", "Accepted key RSA " + testFP + " found at /home/a b/.ssh/authorized_keys:2"},
+		{"key from command", "Accepted key ECDSA-SK " + testFP + " found at (command)"},
+		{"certificate in authorized_keys", `Accepted certificate ID "alice@example.com" (serial 7) signed by CA ED25519 ` + testCAFP + " found at /home/alice/.ssh/authorized_keys:3"},
+		{"certificate via trusted CA", `Accepted certificate ID "alice@example.com" (serial 0) signed by ED25519 CA ` + testCAFP + " via /etc/ssh/ca.pub"},
+		{"certificate ID with quote and spaces", `Accepted certificate ID "a "b" for c" (serial 1) signed by ED25519 CA ` + testCAFP + " via /etc/ssh/ca.pub"},
+		{"hostbased certificate", `Accepted certificate ID "host" signed by ED25519 CA ` + testCAFP + " from alice@client.example.com"},
+		{"hostbased key", "Accepted ED25519 public key " + testFP + " from alice@client.example.com"},
+	}
+
+	p := NewParser(DefaultConfig())
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ev, ok, err := p.Parse(entry(tt.msg))
+			if err != nil || ok {
+				t.Errorf("Parse() = %+v, %v, %v; want ok=false and no error", ev, ok, err)
 			}
 		})
 	}

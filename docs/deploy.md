@@ -88,7 +88,7 @@ sudo bash -c 'read -rsp "Discord webhook URL: " url; echo; printf "%s" "$url" | 
 
 ## 4. Healthchecks.io 체크와 heartbeat secret 생성
 
-에이전트는 시작하고 1분이 지난 뒤부터 1분마다 Healthchecks.io에 ping을 보내고(ADR 0010), 알림 전송이 1분 넘게 막히면 `/fail`을 보낸다. ELWatch의 Discord 웹훅이 막혀도 알려야 하므로 알림 채널은 웹훅이 아닌 것(예: 이메일)으로 정한다.
+에이전트는 시작하고 1분이 지난 뒤부터 1분마다 Healthchecks.io에 ping을 보내고(ADR 0010), 알림 전송이 1분 넘게 막히거나 알림 3건을 연속으로 버리면 `/fail`을 보낸다(ADR 0024). ELWatch의 Discord 웹훅이 막혀도 알려야 하므로 알림 채널은 웹훅이 아닌 것(예: 이메일)으로 정한다.
 
 1. Healthchecks.io에서 체크를 만든다. Period는 1분, Grace는 5분으로 둔다.
 2. 체크 설정에서 "Only POST"를 켠다.
@@ -104,6 +104,7 @@ ping URL은 인증 없이 쓸 수 있는 비밀 값이다. 저장소나 quadlet 
 - 정상 종료할 때는 신호를 보내지 않는다. 재시작은 grace 안에 끝나므로 알림이 오지 않는다.
 - 계획된 점검 전에는 대시보드에서 체크를 pause한다. 점검 뒤 에이전트의 다음 ping이 체크를 up으로 되돌린다.
 - 알림 전송이 첫 실패 후 1분 넘게 막히면 막힌 동안 1분마다 `/fail`을 보낸다. 전송이 복구되면 약 1분 안에 나가는 다음 정기 ping으로 체크가 up으로 돌아온다.
+- Discord가 메시지 자체를 거부해(4xx) 알림 3건을 연속으로 버려도 `/fail`을 1분마다 보낸다 (ADR 0024). 마지막으로 버린 뒤 1시간이 지나거나 알림 전송이 한 번 성공하면 다음 정기 ping으로 체크가 up으로 돌아온다. 1시간 안에 알림을 또 버리면 마지막으로 버린 때부터 1시간을 다시 잰다.
 
 heartbeat는 에이전트의 메인 루프가 돌고 있다는 것만 알린다. journal을 계속 읽고 있다는 뜻은 아니다. 에러 없이 읽기가 멈추면(예: 새로 회전된 journal 파일을 컨테이너가 읽지 못할 때) ping은 계속 나간다. 에이전트 로그에는 처리한 엔트리가 남지 않으므로, 상태 볼륨의 커서 이후 호스트 journal에 엔트리가 쌓여 있는지로 확인한다.
 
@@ -113,7 +114,7 @@ sudo journalctl --after-cursor="$(sudo cat "$dir/cursor")" _SYSTEMD_UNIT=sshd.se
 sudo ausearch -m AVC,USER_AVC -ts recent
 ```
 
-SSH 로그인 알림을 켠 경우, `journalctl`이 몇 분 지난 sshd 엔트리를 보여 주면 에이전트가 그 엔트리를 아직 처리하지 않은 것이다. dnf-automatic 실행이 버퍼에 있는 동안은 커서를 저장하지 않으므로 커서가 잠시 뒤처질 수 있다. 읽기 거부는 `ausearch`의 AVC로 확인한다 (8.3 참고).
+SSH 로그인 알림을 켠 경우, `journalctl`이 몇 분 지난 sshd 엔트리를 보여 주면 에이전트가 그 엔트리를 아직 처리하지 않은 것이다. 알림을 보내지 않은 엔트리의 커서는 5초 주기로 저장하고, dnf-automatic이나 restic 실행이 버퍼에 있는 동안은 저장하지 않는다. 그래서 커서가 dnf-automatic 실행 중에는 수 분, restic 실행 중에는 최대 `maxRunTime`의 두 배(기본 96시간)까지 뒤처질 수 있으니, 그런 실행이 진행 중이면 오래된 엔트리를 이상으로 보지 않는다. 읽기 거부는 `ausearch`의 AVC로 확인한다 (8.3 참고).
 
 ## 5. 설정 파일 설치와 quadlet 설치
 
@@ -183,7 +184,7 @@ sudo journalctl -u elwatch.service -f
 sudo systemctl restart elwatch.service
 ```
 
-알림 전송이 1분 넘게 막히면 에이전트가 Healthchecks.io에 `/fail`을 보내고, 체크에 연결한 채널로 알림이 온다 (ADR 0010 참고). heartbeat 전송이 실패하면 `send heartbeat failed` 경고가 남는다. 상태 코드 404는 ping URL이 잘못되었다는 뜻이며, 4장의 방법으로 secret을 교체한 뒤 서비스를 재시작한다.
+알림 전송이 1분 넘게 막히거나 알림 3건을 연속으로 버리면 에이전트가 Healthchecks.io에 `/fail`을 보내고, 체크에 연결한 채널로 알림이 온다 (ADR 0024 참고). 알림을 버렸을 때는 `give up sending notification` 오류가, 1시간이 지나 `/fail`을 멈출 때는 `dropped notifications expired`가 로그에 남는다. heartbeat 전송이 실패하면 `send heartbeat failed` 경고가 남는다. `heartbeat check not found` 에러가 함께 남으면 ping URL이 잘못되었거나 체크가 삭제된 것이다. 4장의 방법으로 secret을 교체한 뒤 서비스를 재시작한다. Healthchecks.io는 없는 체크나 무시한 ping에도 상태 코드 200을 돌려주므로, 에이전트는 응답 본문이 정확히 `OK`일 때만 성공으로 본다. 체크를 삭제하면 Healthchecks.io는 알림을 보내지 않으므로 이 로그로만 알 수 있다.
 
 ## 7. 설계 메모
 
@@ -200,7 +201,9 @@ sudo systemctl restart elwatch.service
 
 ### 유닛 실패 알림
 
-systemd 유닛이 실패하면 PID 1이 남기는 journal 엔트리(`MESSAGE_ID=d9b373ed...`, "Failed with result")로 감지한다 (ADR 0011). `init.scope`는 이미 읽고 있으므로 권한, 마운트, SELinux 규칙을 추가하지 않는다. 출처가 PID 1이 아닌 엔트리는 알리지 않고 `possible spoofed unit failure log` 경고만 남긴다.
+systemd 유닛이 실패하면 PID 1이 남기는 journal 엔트리(`MESSAGE_ID=d9b373ed...`, "Failed with result")로 감지한다 (ADR 0011). `init.scope`는 이미 읽고 있으므로 권한, 마운트, SELinux 규칙을 추가하지 않는다. 출처가 PID 1이 아닌 엔트리는 알리지 않는다.
+
+`possible spoofed ...` 경고 로그를 위조 탐지 신호로 쓰지 않는다. 에이전트는 켜진 기능이 쓰는 유닛과 `init.scope`의 엔트리만 읽으므로, 이 경고는 그 유닛 안의 프로세스가 남긴 엔트리의 출처가 예상과 다를 때만 남는다. 일반 유저가 자기 세션에서 `logger`나 `sd_journal_send`로 넣은 엔트리는 읽지 않으므로 알림도 경고도 없다.
 
 알리지 않을 유닛은 설정의 `UnitFailureAlert` 문서에 이름 그대로(완전 일치, 템플릿 인스턴스는 각각) 적는다. 인스턴스 없는 템플릿 이름(`getty@.service`)은 어떤 실패와도 일치하지 않으므로 설정 에러가 된다. 이 문서가 없으면 유닛 실패 알림 자체가 꺼진다.
 

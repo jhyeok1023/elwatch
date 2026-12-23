@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -14,15 +15,17 @@ import (
 	"github.com/jhyeok1023/elwatch/internal/state"
 )
 
-// BackupStore persists the newest restic backup, so that a missing backup is
-// noticed across restarts.
+// BackupStore persists the newest restic backup of each unit, so that a missing
+// backup is noticed across restarts.
 type BackupStore interface {
-	LoadBackup() (state.Backup, error)
-	SaveBackup(b state.Backup) error
+	// LoadBackups returns the record of each of units that has one.
+	LoadBackups(units []string) (map[string]state.Backup, error)
+	// SaveBackups replaces all records. It must not retain records.
+	SaveBackups(records map[string]state.Backup) error
 }
 
 // WithResticBackup enables restic backup alerts. Each run collected by c is
-// notified, and a missing backup is notified once no snapshot has been saved
+// notified, and a missing backup is notified once a unit has saved no snapshot
 // for longer than staleAfter.
 func WithResticBackup(c *restic.Collector, store BackupStore, staleAfter time.Duration) Option {
 	return func(a *Agent) {
@@ -31,11 +34,13 @@ func WithResticBackup(c *restic.Collector, store BackupStore, staleAfter time.Du
 }
 
 // WithUnresumedJournal tells the agent that reading did not resume from a saved
-// cursor, so the journal of the time before it is lost. Restic backup alerts
+// cursor, so the journal of the time before it is lost. It starts after the
+// entry of the cursor start, which is saved at once so that a restart does not
+// lose what follows; start is empty if there is no such entry. Restic backup alerts
 // then measure the time since the last snapshot from the start of the agent,
 // instead of reporting a missing backup that was never watched for.
-func WithUnresumedJournal() Option {
-	return func(a *Agent) { a.unresumed = true }
+func WithUnresumedJournal(start string) Option {
+	return func(a *Agent) { a.unresumed, a.unsaved = true, start }
 }
 
 // WithResticCheck enables alerts for restic check runs collected by c that do
@@ -74,8 +79,8 @@ func (a *Agent) flushRestic(ctx context.Context) {
 // run that saved a snapshot counts as a backup even if its unit then failed,
 // because the snapshot can be restored. An interrupted run never counts: its
 // snapshot line cannot be told from quoted text without the end of the run.
-// The unit's own failure, such as one of
-// an ExecStartPre or ExecStartPost command, is left to UnitFailureAlert.
+// A unit that failed before restic printed anything is left to
+// UnitFailureAlert.
 func (a *Agent) sendBackupReport(ctx context.Context, r restic.Report) {
 	switch {
 	case !r.HasOutput:
@@ -87,11 +92,16 @@ func (a *Agent) sendBackupReport(ctx context.Context, r restic.Report) {
 	case r.Summary.Snapshot == "":
 		a.send(ctx, backupFailedMessage(r))
 	default:
-		recovered := a.lastBackup.Stale && !r.End.Before(a.lastBackup.Since)
+		last := a.lastBackups[r.Unit]
+		// A snapshot on record was notified before this run was read again
+		// after a restart. It resolves nothing, and recording it again would
+		// clear the missing backup notified since.
+		replayed := r.Summary.Snapshot == last.Snapshot
+		recovered := !replayed && last.Stale && !r.End.Before(last.Since)
 		a.send(ctx, backupMessage(r, recovered))
 		// The run is read again after a restart. Recording it now would
 		// clear the missing backup that its alert has yet to resolve.
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || replayed {
 			return
 		}
 		a.recordBackup(r)
@@ -120,94 +130,121 @@ func (a *Agent) logSilentRun(r restic.Report) {
 	a.logger.Info("restic run without output", "unit", r.Unit, "result", r.Result, "invocation", r.InvocationID)
 }
 
-// recordBackup makes r the newest backup unless a newer snapshot is on record,
-// as when old journal entries are read again after a restart. A record without
-// a snapshot only holds when watching began, so any snapshot replaces it.
+// recordBackup makes r the newest backup of its unit unless a newer snapshot is
+// on record, as when old journal entries are read again after a restart. A
+// record without a snapshot only holds when watching began, so any snapshot
+// replaces it.
 func (a *Agent) recordBackup(r restic.Report) {
+	last := a.lastBackups[r.Unit]
 	b := state.Backup{Since: r.End, Snapshot: r.Summary.Snapshot, Host: r.Host}
-	if r.End.Before(a.lastBackup.Since) {
-		if a.lastBackup.Snapshot != "" {
+	if r.End.Before(last.Since) {
+		if last.Snapshot != "" {
 			return
 		}
 		// The missing backup notified so far continues past this older one.
-		b.Stale = a.lastBackup.Stale
+		b.Stale = last.Stale
 	}
-	a.saveBackup(b)
+	a.saveBackup(r.Unit, b)
 }
 
-// checkStale notifies a missing backup once per period without one, even
-// while a backup run is in progress, because a hung run must not delay the
-// alert. It waits until the journal has been read to its end once, because an
-// older entry not read yet may bring a snapshot. A record later than now means the
-// clock was set back; it is not trusted, because it could hide a missing
-// backup, and is measured again from now.
+// checkStale notifies the missing backups of all units. It waits until the
+// journal has been read to its end once, because an older entry not read yet
+// may bring a snapshot.
 func (a *Agent) checkStale(ctx context.Context) {
-	if a.backups == nil || a.lastBackup.Stale || ctx.Err() != nil {
+	if a.backups == nil || !a.caughtUp {
 		return
 	}
-	if !a.caughtUp {
+	for _, unit := range a.backups.Units() {
+		a.checkStaleUnit(ctx, unit)
+	}
+}
+
+// checkStaleUnit notifies a missing backup of unit once per period without
+// one, even while a backup run is in progress, because a hung run must not
+// delay the alert. A run that has ended is about to be reported and may bring a
+// snapshot, so it is waited for. A record later than now means the clock was set back; it is
+// not trusted, because it could hide a missing backup, and is measured again
+// from now.
+func (a *Agent) checkStaleUnit(ctx context.Context, unit string) {
+	b := a.lastBackups[unit]
+	if b.Stale || ctx.Err() != nil || a.backups.Ending(unit) {
 		return
 	}
 	now := a.now()
-	elapsed := now.Sub(a.lastBackup.Since)
+	elapsed := now.Sub(b.Since)
 	if elapsed < 0 {
-		a.logger.Warn("last restic backup is in the future, measuring from now", "since", a.lastBackup.Since)
-		b := a.lastBackup
-		b.Since, b.Stale = now, false
-		a.saveBackup(b)
+		a.logger.Warn("last restic backup is in the future, measuring from now", "unit", unit, "since", b.Since)
+		b.Since = now
+		a.saveBackup(unit, b)
 		return
 	}
 	if elapsed <= a.staleAfter {
 		return
 	}
-	a.send(ctx, staleBackupMessage(a.lastBackup, elapsed, a.staleAfter, now))
+	a.send(ctx, staleBackupMessage(unit, b, elapsed, a.staleAfter, now))
 	if ctx.Err() != nil {
 		return
 	}
-	b := a.lastBackup
 	b.Stale = true
-	a.saveBackup(b)
+	a.saveBackup(unit, b)
 }
 
-// loadBackup restores the backup record. Without a usable one, staleness is
-// measured from now, so the first alert comes no earlier than staleAfter.
-func (a *Agent) loadBackup() {
+// loadBackups restores the backup record of each unit. For a unit without a
+// usable one, staleness is measured from now, so its first alert comes no
+// earlier than staleAfter.
+func (a *Agent) loadBackups() {
 	if a.backups == nil {
 		return
 	}
-	b, err := a.backupStore.LoadBackup()
+	units, now := a.backups.Units(), a.now()
+	stored, err := a.backupStore.LoadBackups(units)
+	readable := err == nil || errors.Is(err, state.ErrCorrupt)
 	switch {
-	case errors.Is(err, state.ErrCorrupt):
-		a.logger.Warn("replace corrupt restic backup record, measuring from now", "err", err)
-		a.saveBackup(state.Backup{Since: a.now()})
+	case !readable:
+		a.logger.Error("load last restic backups, measuring from now", "err", err)
 	case err != nil:
-		// The file may be intact and readable again later, so it is kept.
-		a.logger.Error("load last restic backup, measuring from now", "err", err)
-		a.lastBackup = state.Backup{Since: a.now()}
-	case b.Since.IsZero():
-		a.saveBackup(state.Backup{Since: a.now()})
-	case a.unresumed:
-		a.logger.Info("journal not resumed, measuring last restic backup from now")
-		b.Since, b.Stale = a.now(), false
-		a.saveBackup(b)
-	default:
-		a.lastBackup = b
+		a.logger.Warn("replace corrupt restic backup records, measuring from now", "err", err)
+	case a.unresumed && len(stored) > 0:
+		a.logger.Info("journal not resumed, measuring last restic backups from now")
+	}
+
+	a.lastBackups = make(map[string]state.Backup, len(units))
+	for _, unit := range units {
+		b := stored[unit]
+		if b.Since.IsZero() || a.unresumed {
+			b.Since, b.Stale = now, false
+		}
+		a.lastBackups[unit] = b
+	}
+	// An unreadable file may be intact and readable again later, so it is kept
+	// until there is a new record to save.
+	if readable && !maps.Equal(a.lastBackups, stored) {
+		a.saveBackups()
 	}
 }
 
-// saveBackup keeps b in memory and on disk. A failing store is logged, because
-// the record in memory still serves until the agent restarts.
-func (a *Agent) saveBackup(b state.Backup) {
-	a.lastBackup = b
-	if err := a.backupStore.SaveBackup(b); err != nil {
-		a.logger.Error("save last restic backup", "err", err)
+func (a *Agent) saveBackup(unit string, b state.Backup) {
+	a.lastBackups[unit] = b
+	a.saveBackups()
+}
+
+// saveBackups stores the records in memory. A failing store is logged, because
+// the records in memory still serve until the agent restarts.
+func (a *Agent) saveBackups() {
+	if err := a.backupStore.SaveBackups(a.lastBackups); err != nil {
+		a.logger.Error("save last restic backups", "err", err)
 	}
 }
 
+// backupMessage reports a run that saved a snapshot. A unit that failed all
+// the same may have run another backup that saved none.
 func backupMessage(r restic.Report, recovered bool) notify.Message {
 	title, sev := "restic 백업 완료", notify.SeverityInfo
-	if r.Summary.Incomplete {
+	switch {
+	case r.Summary.Incomplete:
 		title, sev = "restic 백업: 일부 파일 읽기 실패", notify.SeverityWarning
+	case r.Result != restic.ResultSuccess:
+		title, sev = "restic 백업: 스냅샷 저장, 유닛은 실패", notify.SeverityWarning
 	}
 	if recovered {
 		title += " (누락 해소)"
@@ -265,7 +302,7 @@ func resticProblemMessage(r restic.Report, title string, sev notify.Severity) no
 	}
 }
 
-func staleBackupMessage(b state.Backup, elapsed, limit time.Duration, now time.Time) notify.Message {
+func staleBackupMessage(unit string, b state.Backup, elapsed, limit time.Duration, now time.Time) notify.Message {
 	host := b.Host
 	if host == "" {
 		host = unknownHost
@@ -279,6 +316,7 @@ func staleBackupMessage(b state.Backup, elapsed, limit time.Duration, now time.T
 		Severity: notify.SeverityCritical,
 		Fields: []notify.Field{
 			{Name: "호스트", Value: host, Short: true},
+			{Name: "유닛", Value: unit, Short: true, Literal: true},
 			{Name: "마지막 스냅샷", Value: last, Short: true, Literal: b.Snapshot != ""},
 			{Name: "경과", Value: formatHours(elapsed), Short: true},
 			{Name: "기준", Value: formatHours(limit), Short: true},
@@ -307,8 +345,8 @@ func resticFields(r restic.Report) []notify.Field {
 }
 
 // issuesBody joins the issue lines of r, with a marker for the omitted lines
-// between its head and tail. URL credentials are removed because restic
-// errors can quote a repository location.
+// between its head and tail. URLs are redacted because restic errors can quote
+// a repository location.
 func issuesBody(r restic.Report) string {
 	if len(r.Issues) == 0 {
 		return ""
@@ -318,7 +356,7 @@ func issuesBody(r restic.Report) string {
 		lines = append(lines, fmt.Sprintf("… 외 %d줄", r.OmittedIssues))
 	}
 	lines = append(lines, r.TailIssues...)
-	return urlUserinfoRE.ReplaceAllString(strings.Join(lines, "\n"), "://***@")
+	return redactURLs(strings.Join(lines, "\n"))
 }
 
 func formatCounts(c restic.Counts) string {
