@@ -93,11 +93,15 @@ func (a *Agent) sendBackupReport(ctx context.Context, r restic.Report) {
 		a.send(ctx, backupFailedMessage(r))
 	default:
 		last := a.lastBackups[r.Unit]
-		recovered := last.Stale && !r.End.Before(last.Since)
+		// A snapshot on record was notified before this run was read again
+		// after a restart. It resolves nothing, and recording it again would
+		// clear the missing backup notified since.
+		replayed := r.Summary.Snapshot == last.Snapshot
+		recovered := !replayed && last.Stale && !r.End.Before(last.Since)
 		a.send(ctx, backupMessage(r, recovered))
 		// The run is read again after a restart. Recording it now would
 		// clear the missing backup that its alert has yet to resolve.
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || replayed {
 			return
 		}
 		a.recordBackup(r)

@@ -385,6 +385,36 @@ func TestResticRecoveryAfterStale(t *testing.T) {
 	}
 }
 
+// A run that was recorded before a restart is read again when the journal
+// cursor was not saved. It must neither report the missing backup as resolved
+// nor clear it, or the missing backup is notified again on the next tick.
+func TestResticReplayedRunKeepsStale(t *testing.T) {
+	at := time.Now().Add(-30 * time.Hour)
+	initial := state.Backup{Since: at.Add(time.Minute), Snapshot: "127a8d8b", Host: "odyssey", Stale: true}
+	h := newResticHarness(t, resticRun("b", backupUnit, resticBackupOutput, restic.ResultSuccess, at), initial,
+		WithTickInterval(time.Millisecond))
+	h.run(t, func() bool {
+		if len(h.resticMessages()) == 0 {
+			return false
+		}
+		// Let a few ticks pass to show that no missing backup alert follows.
+		time.Sleep(20 * time.Millisecond)
+		return true
+	})
+
+	msgs := h.resticMessages()
+	if len(msgs) != 1 || msgs[0].Title != "restic 백업 완료" {
+		var titles []string
+		for _, m := range msgs {
+			titles = append(titles, m.Title)
+		}
+		t.Errorf("titles = %q, want only the plain completion", titles)
+	}
+	if got := h.backups.Get(); got != initial {
+		t.Errorf("backup = %+v, want %+v unchanged", got, initial)
+	}
+}
+
 func TestResticOldBackupDoesNotRewind(t *testing.T) {
 	now := time.Now()
 	initial := state.Backup{Since: now.Add(-time.Hour), Snapshot: "aaaaaaaa"}
