@@ -155,8 +155,6 @@ type run struct {
 	expedited bool
 	// overdue reports that the run was reported as unfinished.
 	overdue bool
-	// revived reports that output arrived after the overdue report.
-	revived bool
 	// snapshotPID is the _PID of the process that printed the snapshot line
 	// of the report, or empty if there is none.
 	snapshotPID string
@@ -243,9 +241,6 @@ func (c *Collector) Add(e journal.Entry) (bool, error) {
 	}
 	r := &ru.report
 	r.HasOutput = true
-	if ru.overdue {
-		ru.revived = true
-	}
 	c.addLine(ru, e.Fields["_PID"], journal.Sanitize(msg))
 	return true, nil
 }
@@ -400,11 +395,12 @@ func (c *Collector) markFinished(e journal.Entry) error {
 
 // Ready returns the reports that are due, ordered by Start and then
 // InvocationID: runs whose end, or interruption, was received at least
-// EndGrace before now or that had to make room, which are removed, and runs that exceeded MaxRunTime
-// without an end, which are reported once as unfinished and kept so that
-// their end is still reported. The output of an unfinished run is dropped
-// without a report once it exceeds twice MaxRunTime. Later entries of that run
-// are collected again, so its end is reported with the output that followed.
+// EndGrace before now or that had to make room, which are removed, and runs
+// that exceeded MaxRunTime without an end, which are reported once as
+// unfinished and kept so that their end is still reported. The output of an
+// unfinished run is dropped without a report once it exceeds twice MaxRunTime.
+// Later entries of that run are collected again, so its end is reported with
+// the output that followed.
 func (c *Collector) Ready(now time.Time) []Report {
 	var out []Report
 	for id, ru := range c.runs {
@@ -485,18 +481,13 @@ func (c *Collector) Ending(unit string) bool {
 	return false
 }
 
-// Len returns the number of buffered runs whose report is still pending. A
-// run already reported as unfinished is not counted, so that it does not
-// hold back the caller's journal position indefinitely, unless it received
-// output after that report: its summary may still be in flight.
+// Len returns the number of buffered runs. A run stays buffered until it is
+// reported as ended or interrupted, or dropped for exceeding twice MaxRunTime,
+// even after it was reported as unfinished: its output may be lost to a
+// caller that moved its journal position past it, so the position is held
+// until then.
 func (c *Collector) Len() int {
-	n := 0
-	for _, ru := range c.runs {
-		if !ru.overdue || ru.revived || !ru.endSeen.IsZero() {
-			n++
-		}
-	}
-	return n
+	return len(c.runs)
 }
 
 // validInvocationID reports whether id is 32 lowercase hexadecimal characters,
