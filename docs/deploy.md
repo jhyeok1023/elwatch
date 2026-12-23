@@ -183,7 +183,7 @@ sudo journalctl -u elwatch.service -f
 sudo systemctl restart elwatch.service
 ```
 
-알림 전송이 1분 넘게 막히면 에이전트가 Healthchecks.io에 `/fail`을 보내고, 체크에 연결한 채널로 알림이 온다 (ADR 0010 참고). heartbeat 전송이 실패하면 `send heartbeat failed` 경고가 남는다. 상태 코드 404는 ping URL이 잘못되었다는 뜻이며, 4장의 방법으로 secret을 교체한 뒤 서비스를 재시작한다.
+알림 전송이 1분 넘게 막히면 에이전트가 Healthchecks.io에 `/fail`을 보내고, 체크에 연결한 채널로 알림이 온다 (ADR 0010 참고). heartbeat 전송이 실패하면 `send heartbeat failed` 경고가 남는다. `heartbeat check not found` 에러가 함께 남으면 ping URL이 잘못되었거나 체크가 삭제된 것이다. 4장의 방법으로 secret을 교체한 뒤 서비스를 재시작한다. Healthchecks.io는 없는 체크나 무시한 ping에도 상태 코드 200을 돌려주므로, 에이전트는 응답 본문이 정확히 `OK`일 때만 성공으로 본다. 체크를 삭제하면 Healthchecks.io는 알림을 보내지 않으므로 이 로그로만 알 수 있다.
 
 ## 7. 설계 메모
 

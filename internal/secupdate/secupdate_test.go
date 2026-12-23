@@ -92,6 +92,7 @@ func TestNewCollectorValidation(t *testing.T) {
 		{"no units", func(c *Config) { c.Units = nil }},
 		{"empty unit", func(c *Config) { c.Units = []string{""} }},
 		{"zero idle", func(c *Config) { c.IdleTimeout = 0 }},
+		{"negative grace", func(c *Config) { c.EndGrace = -1 }},
 		{"zero lines", func(c *Config) { c.MaxLines = 0 }},
 		{"zero bytes", func(c *Config) { c.MaxBytes = 0 }},
 	}
@@ -346,9 +347,66 @@ func TestReadyOnSuccessMessage(t *testing.T) {
 	if ok, err := c.Add(finished(unit, idA, t0)); ok || err != nil {
 		t.Fatalf("Add(finished) = %v, %v; want false, nil", ok, err)
 	}
-	got := c.Ready(t0)
+	grace := DefaultConfig().EndGrace
+	if got := c.Ready(t0.Add(grace - time.Nanosecond)); len(got) != 0 {
+		t.Fatalf("Ready within the grace = %+v, want none", got)
+	}
+	got := c.Ready(t0.Add(grace))
 	if len(got) != 1 || got[0].InvocationID != idA {
 		t.Fatalf("Ready = %+v, want only invocation A", got)
+	}
+}
+
+func TestLateOutputJoinsFinishedRun(t *testing.T) {
+	const unit = "dnf-automatic-notifyonly.service"
+	c := newCollector(t, nil)
+	mustAdd(t, c, good(idA, "a", t0))
+	if _, err := c.Add(finished(unit, idA, t0)); err != nil {
+		t.Fatalf("Add(finished): %v", err)
+	}
+	if got := c.Ready(t0); len(got) != 0 {
+		t.Fatalf("Ready before the late line = %+v, want none", got)
+	}
+	mustAdd(t, c, good(idA, "late", t0.Add(time.Second)))
+
+	got := c.Ready(t0.Add(DefaultConfig().EndGrace))
+	if len(got) != 1 || !reflect.DeepEqual(got[0].Lines, []string{"a", "late"}) {
+		t.Fatalf("Ready = %+v, want one report with the late line", got)
+	}
+	if ok, err := c.Add(good(idA, "too late", t0)); ok || err != nil || c.Len() != 0 {
+		t.Errorf("Add after the report = %v, %v, Len %d; want ignored", ok, err, c.Len())
+	}
+}
+
+func TestOutputAfterIdleReportKept(t *testing.T) {
+	c := newCollector(t, nil)
+	mustAdd(t, c, good(idA, "a", t0))
+	later := t0.Add(time.Minute)
+	if got := c.Ready(later); len(got) != 1 {
+		t.Fatalf("Ready = %+v, want the idle run", got)
+	}
+	mustAdd(t, c, good(idA, "b", later))
+	if c.Len() != 1 {
+		t.Error("output of a run that was only idle is lost")
+	}
+}
+
+func TestBacklogBeyondCapReported(t *testing.T) {
+	const unit, runs = "dnf-automatic-notifyonly.service", maxInvocations + 4
+	c := newCollector(t, nil)
+	c.now = func() time.Time { return t0 }
+	n := 0
+	for i := range runs {
+		id, at := fmt.Sprintf("%032x", i+1), t0.Add(time.Duration(i)*time.Hour)
+		for _, e := range []journal.Entry{good(id, "x", at), finished(unit, id, at)} {
+			if _, err := c.Add(e); err != nil {
+				t.Fatalf("Add(run %d): %v", i, err)
+			}
+			n += len(c.Ready(t0))
+		}
+	}
+	if n += len(c.Ready(t0.Add(time.Minute))); n != runs {
+		t.Errorf("%d runs reported, want %d", n, runs)
 	}
 }
 

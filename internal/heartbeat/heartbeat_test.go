@@ -31,11 +31,20 @@ func (r *recorder) got() []string {
 
 func newServer(t *testing.T, status int) (*httptest.Server, *recorder) {
 	t.Helper()
+	body := "body with " + secret
+	if status == http.StatusOK {
+		body = "OK"
+	}
+	return newBodyServer(t, status, body)
+}
+
+func newBodyServer(t *testing.T, status int, body string) (*httptest.Server, *recorder) {
+	t.Helper()
 	rec := &recorder{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rec.add(r)
 		w.WriteHeader(status)
-		_, _ = w.Write([]byte("body with " + secret))
+		_, _ = w.Write([]byte(body))
 	}))
 	t.Cleanup(srv.Close)
 	return srv, rec
@@ -87,6 +96,38 @@ func TestUnexpectedStatus(t *testing.T) {
 				var se *StatusError
 				if !errors.As(err, &se) || se.StatusCode != code {
 					t.Errorf("%s = %v, want StatusError %d", name, err, code)
+				}
+				if err != nil && strings.Contains(err.Error(), secret) {
+					t.Errorf("%s error leaks secret: %v", name, err)
+				}
+			}
+		})
+	}
+}
+
+func TestPingNotRecorded(t *testing.T) {
+	tests := []struct {
+		name, body string
+		want       error
+	}{
+		{"accepted", "OK", nil},
+		{"trailing newline", "OK\n", nil},
+		{"unknown check", "OK (not found)", ErrCheckNotFound},
+		{"rate limited", "OK (rate limited)", ErrPingIgnored},
+		{"other page", "<html>" + secret, ErrPingIgnored},
+		{"empty", "", ErrPingIgnored},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, _ := newBodyServer(t, http.StatusOK, tt.body)
+			c, err := New(srv.URL+"/ping/"+secret, withAllowHTTP())
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			for name, call := range map[string]func(context.Context) error{"Ping": c.Ping, "Fail": c.Fail} {
+				err := call(context.Background())
+				if !errors.Is(err, tt.want) {
+					t.Errorf("%s = %v, want %v", name, err, tt.want)
 				}
 				if err != nil && strings.Contains(err.Error(), secret) {
 					t.Errorf("%s error leaks secret: %v", name, err)

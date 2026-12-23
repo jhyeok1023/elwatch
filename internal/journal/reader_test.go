@@ -250,6 +250,36 @@ func TestSeekEmptyCursorWithoutMatchingEntries(t *testing.T) {
 	}
 }
 
+func TestTailResumesAtSamePlace(t *testing.T) {
+	dir := writeJournal(t, testEntries())
+	r := openTestReader(t, dir)
+	if err := r.Seek(""); err != nil {
+		t.Fatal(err)
+	}
+	if r.Tail() == "" {
+		t.Fatal("Tail() is empty although the journal has matching entries")
+	}
+	writeJournalFile(t, dir, "later.journal", 5, []exportEntry{{"sshd.service", "new"}})
+
+	restarted := openTestReader(t, dir)
+	if err := restarted.Seek(r.Tail()); err != nil {
+		t.Fatal(err)
+	}
+	if got := readMessages(t, restarted, 1); got[0] != "new" {
+		t.Errorf("messages = %v, want [new]", got)
+	}
+}
+
+func TestTailWithoutMatchingEntries(t *testing.T) {
+	r := openTestReader(t, writeJournal(t, []exportEntry{{"cron.service", "other"}}))
+	if err := r.Seek(""); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.Tail(); got != "" {
+		t.Errorf("Tail() = %q, want empty", got)
+	}
+}
+
 func TestSeekInvalidCursor(t *testing.T) {
 	j, err := sdjournal.NewJournalFromDir(t.TempDir())
 	if err != nil {

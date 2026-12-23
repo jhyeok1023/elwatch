@@ -148,8 +148,8 @@ type Agent struct {
 	// delivered one.
 	dropped int
 
-	// unsaved is the cursor of the latest processed entry that has not been
-	// saved yet.
+	// unsaved is the cursor of the latest processed entry, or of the entry
+	// before the first one, that has not been saved yet.
 	unsaved string
 
 	// lastNotice is the last delivered update notice. It is kept in memory so
@@ -195,6 +195,9 @@ type nextResult struct {
 func (a *Agent) Run(ctx context.Context) error {
 	a.loadNotice()
 	a.loadBackups()
+	// The records above must be measured from now before a saved cursor makes
+	// the next start look resumed.
+	a.saveCursor()
 
 	ctx, cancel := context.WithCancel(ctx)
 	results := make(chan nextResult)

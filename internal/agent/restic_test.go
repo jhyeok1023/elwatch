@@ -537,7 +537,7 @@ func TestResticStaleWaitsForCatchUp(t *testing.T) {
 func TestResticUnresumedJournalMeasuresFromNow(t *testing.T) {
 	before := time.Now()
 	initial := state.Backup{Since: before.Add(-30 * time.Hour), Snapshot: "50dd7c39", Host: "odyssey", Stale: true}
-	h := newResticHarness(t, nil, initial, WithTickInterval(time.Millisecond), WithUnresumedJournal())
+	h := newResticHarness(t, nil, initial, WithTickInterval(time.Millisecond), WithUnresumedJournal(""))
 	h.run(t, func() bool { return h.backups.Get() != initial })
 
 	b := h.backups.Get()
@@ -579,6 +579,25 @@ func TestResticStaleWaitsForBacklog(t *testing.T) {
 	}
 	if want := []string{"restic 백업 완료"}; !reflect.DeepEqual(titles, want) {
 		t.Errorf("titles = %q, want %q", titles, want)
+	}
+}
+
+func TestResticStaleWaitsForEndedRun(t *testing.T) {
+	now := time.Now()
+	initial := state.Backup{Since: now.Add(-30 * time.Hour), Snapshot: "50dd7c39"}
+	entries := resticRun("b", backupUnit, resticBackupOutput, restic.ResultSuccess, now.Add(-20*time.Hour))
+	h := newResticHarness(t, entries, initial, WithTickInterval(time.Millisecond))
+	cfg := restic.DefaultBackupConfig()
+	cfg.EndGrace = 50 * time.Millisecond
+	backups, err := restic.NewCollector(cfg)
+	if err != nil {
+		t.Fatalf("NewCollector: %v", err)
+	}
+	h.agent.backups = backups
+	h.run(t, func() bool { return h.backups.Get().Snapshot == "127a8d8b" })
+
+	if msgs := h.resticMessages(); len(msgs) != 1 || msgs[0].Title != "restic 백업 완료" {
+		t.Errorf("messages = %+v, want only the finished backup", msgs)
 	}
 }
 

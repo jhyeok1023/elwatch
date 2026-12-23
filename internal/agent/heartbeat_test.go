@@ -223,6 +223,7 @@ func TestHeartbeatErrorsDoNotBlockNotifications(t *testing.T) {
 	}{
 		{"network", errors.New("connection refused"), []string{"send heartbeat failed"}},
 		{"not found", &heartbeat.StatusError{StatusCode: 404}, []string{"send heartbeat failed", "ping URL is probably wrong"}},
+		{"unknown check", heartbeat.ErrCheckNotFound, []string{"send heartbeat failed", "ping URL is probably wrong"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -488,6 +488,56 @@ func TestTooManyInvocations(t *testing.T) {
 	}
 }
 
+func TestBacklogBeyondCapReported(t *testing.T) {
+	const runs = maxInvocations + 4
+	c := newCollector(t)
+	var got []string
+	for i := range runs {
+		id, at := fmt.Sprintf("%032x", i+1), t0.Add(time.Duration(i)*time.Hour)
+		out := outputEntry(id, "snapshot 50dd7c39 saved")
+		out.Realtime = at
+		for _, e := range []journal.Entry{out, endEntry(id, ResultSuccess, at.Add(time.Minute))} {
+			if _, err := c.Add(e); err != nil {
+				t.Fatalf("Add(run %d): %v", i, err)
+			}
+			for _, r := range c.Ready(t0) {
+				got = append(got, r.InvocationID)
+			}
+		}
+	}
+	for _, r := range c.Ready(afterGrace) {
+		got = append(got, r.InvocationID)
+	}
+	if len(got) != runs {
+		t.Fatalf("%d runs reported, want %d", len(got), runs)
+	}
+	for i, id := range got {
+		if want := fmt.Sprintf("%032x", i+1); id != want {
+			t.Errorf("report %d = %s, want %s", i, id, want)
+		}
+	}
+}
+
+func TestEnding(t *testing.T) {
+	c := newCollector(t)
+	if _, err := c.Add(outputEntry(invID, "x")); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if c.Ending(unit) {
+		t.Error("Ending = true for a run in progress")
+	}
+	if _, err := c.Add(endEntry(invID, ResultSuccess, t0)); err != nil {
+		t.Fatalf("Add(end): %v", err)
+	}
+	if !c.Ending(unit) || c.Ending("other.service") {
+		t.Error("Ending does not report just the unit whose run ended")
+	}
+	readyOne(t, c)
+	if c.Ending(unit) {
+		t.Error("Ending = true after the report")
+	}
+}
+
 func TestSanitizedIssue(t *testing.T) {
 	c := newCollector(t)
 	addAll(t, c, []string{"error: open /srv/\x1b[31mx: permission denied"}, "exit-code")

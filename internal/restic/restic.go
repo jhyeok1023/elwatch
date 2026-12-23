@@ -46,8 +46,8 @@ const (
 var ErrUntrustedSource = errors.New("restic: untrusted journal entry")
 
 // ErrTooManyInvocations is returned by Collector.Add when the entry would
-// start a new invocation while the maximum number are already buffered. The
-// entry is dropped.
+// start a new invocation while the maximum number are already buffered and
+// none of them has ended. The entry is dropped.
 var ErrTooManyInvocations = errors.New("restic: too many concurrent invocations")
 
 // Config configures a Collector.
@@ -150,6 +150,9 @@ type run struct {
 	firstSeen time.Time
 	// endSeen is when the end of the run was received, or zero.
 	endSeen time.Time
+	// expedited reports that the ended run is due before its grace is over,
+	// to make room for another one.
+	expedited bool
 	// overdue reports that the run was reported as unfinished.
 	overdue bool
 	// revived reports that output arrived after the overdue report.
@@ -207,7 +210,9 @@ func NewCollector(cfg Config) (*Collector, error) {
 // systemd's own message that a configured unit finished is not a report line:
 // Add returns (false, nil) and records the run's result, creating an empty
 // report if no output was seen. An entry that would start a new invocation
-// beyond the concurrency cap yields ErrTooManyInvocations and is dropped.
+// beyond the concurrency cap makes the oldest ended run due at once. If no run
+// has ended, it yields ErrTooManyInvocations and is dropped. Callers that read
+// a backlog must therefore call Ready after each entry.
 func (c *Collector) Add(e journal.Entry) (bool, error) {
 	c.observe(e)
 	unit := e.Fields["_SYSTEMD_UNIT"]
@@ -268,7 +273,7 @@ func (c *Collector) lookup(id, unit string, e journal.Entry) (*run, error) {
 	ru := c.runs[id]
 	switch {
 	case ru == nil:
-		if len(c.runs) >= maxInvocations {
+		if len(c.runs) >= maxInvocations && !c.makeRoom() {
 			return nil, fmt.Errorf("%w: limit %d", ErrTooManyInvocations, maxInvocations)
 		}
 		// An abandoned run had output and was reported as unfinished.
@@ -298,6 +303,26 @@ func (c *Collector) lookup(id, unit string, e journal.Entry) (*run, error) {
 		r.End = e.Realtime
 	}
 	return ru, nil
+}
+
+// makeRoom lets the next Ready report the ended run with the oldest output
+// without waiting for the rest of its end grace. It reports false if no run
+// has ended.
+func (c *Collector) makeRoom() bool {
+	var oldest *run
+	for _, ru := range c.runs {
+		if ru.endSeen.IsZero() || ru.expedited {
+			continue
+		}
+		if oldest == nil || ru.report.End.Before(oldest.report.End) {
+			oldest = ru
+		}
+	}
+	if oldest == nil {
+		return false
+	}
+	oldest.expedited = true
+	return true
 }
 
 // addLine records line, printed by the process pid, in the report of ru.
@@ -375,7 +400,7 @@ func (c *Collector) markFinished(e journal.Entry) error {
 
 // Ready returns the reports that are due, ordered by Start and then
 // InvocationID: runs whose end, or interruption, was received at least
-// EndGrace before now, which are removed, and runs that exceeded MaxRunTime
+// EndGrace before now or that had to make room, which are removed, and runs that exceeded MaxRunTime
 // without an end, which are reported once as unfinished and kept so that
 // their end is still reported. The output of an unfinished run is dropped
 // without a report once it exceeds twice MaxRunTime. Later entries of that run
@@ -386,7 +411,7 @@ func (c *Collector) Ready(now time.Time) []Report {
 		age := c.age(ru, now)
 		switch {
 		case !ru.endSeen.IsZero():
-			if now.Sub(ru.endSeen) >= c.cfg.EndGrace {
+			if ru.expedited || now.Sub(ru.endSeen) >= c.cfg.EndGrace {
 				out = append(out, ru.report)
 				c.release(id)
 			}
@@ -447,6 +472,17 @@ func (c *Collector) ExtendIdle(d time.Duration) {
 			ru.endSeen = ru.endSeen.Add(d)
 		}
 	}
+}
+
+// Ending reports whether a run of unit has ended and waits for its end grace, so
+// that Ready is about to report it.
+func (c *Collector) Ending(unit string) bool {
+	for _, ru := range c.runs {
+		if ru.report.Unit == unit && !ru.endSeen.IsZero() {
+			return true
+		}
+	}
+	return false
 }
 
 // Len returns the number of buffered runs whose report is still pending. A

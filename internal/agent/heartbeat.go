@@ -78,7 +78,7 @@ func (a *Agent) logHeartbeatError(err error) {
 	}
 	a.logger.Warn("send heartbeat failed", "err", err)
 	var se *heartbeat.StatusError
-	if errors.As(err, &se) && se.StatusCode == http.StatusNotFound {
+	if errors.Is(err, heartbeat.ErrCheckNotFound) || (errors.As(err, &se) && se.StatusCode == http.StatusNotFound) {
 		a.logger.Error("heartbeat check not found, the ping URL is probably wrong")
 	}
 }

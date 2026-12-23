@@ -34,11 +34,13 @@ func WithResticBackup(c *restic.Collector, store BackupStore, staleAfter time.Du
 }
 
 // WithUnresumedJournal tells the agent that reading did not resume from a saved
-// cursor, so the journal of the time before it is lost. Restic backup alerts
+// cursor, so the journal of the time before it is lost. It starts after the
+// entry of the cursor start, which is saved at once so that a restart does not
+// lose what follows; start is empty if there is no such entry. Restic backup alerts
 // then measure the time since the last snapshot from the start of the agent,
 // instead of reporting a missing backup that was never watched for.
-func WithUnresumedJournal() Option {
-	return func(a *Agent) { a.unresumed = true }
+func WithUnresumedJournal(start string) Option {
+	return func(a *Agent) { a.unresumed, a.unsaved = true, start }
 }
 
 // WithResticCheck enables alerts for restic check runs collected by c that do
@@ -155,12 +157,13 @@ func (a *Agent) checkStale(ctx context.Context) {
 
 // checkStaleUnit notifies a missing backup of unit once per period without
 // one, even while a backup run is in progress, because a hung run must not
-// delay the alert. A record later than now means the clock was set back; it is
+// delay the alert. A run that has ended is about to be reported and may bring a
+// snapshot, so it is waited for. A record later than now means the clock was set back; it is
 // not trusted, because it could hide a missing backup, and is measured again
 // from now.
 func (a *Agent) checkStaleUnit(ctx context.Context, unit string) {
 	b := a.lastBackups[unit]
-	if b.Stale || ctx.Err() != nil {
+	if b.Stale || ctx.Err() != nil || a.backups.Ending(unit) {
 		return
 	}
 	now := a.now()

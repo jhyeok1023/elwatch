@@ -211,7 +211,11 @@ func (h *harness) setOffset(d time.Duration) {
 
 func newHarness(t *testing.T, entries []journal.Entry, opts ...Option) *harness {
 	t.Helper()
-	col, err := secupdate.NewCollector(secupdate.DefaultConfig())
+	// Without an end grace, finished runs are reported on the entry that ends
+	// them instead of on a later tick.
+	cfg := secupdate.DefaultConfig()
+	cfg.EndGrace = 0
+	col, err := secupdate.NewCollector(cfg)
 	if err != nil {
 		t.Fatalf("NewCollector: %v", err)
 	}
@@ -463,6 +467,14 @@ func TestSecurityUpdateReport(t *testing.T) {
 	}
 	if got := fieldMap(m); !reflect.DeepEqual(got, map[string]string{"호스트": "odyssey"}) {
 		t.Errorf("fields = %v", got)
+	}
+}
+
+func TestStartCursorSavedWithoutEntries(t *testing.T) {
+	h := newHarness(t, nil, WithUnresumedJournal("start"))
+	h.run(t, func() bool { return len(h.store.Saved()) > 0 })
+	if got := h.store.Saved(); !reflect.DeepEqual(got, []string{"start"}) {
+		t.Errorf("saved = %q, want only the start of reading", got)
 	}
 }
 

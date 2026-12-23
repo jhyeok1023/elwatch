@@ -41,7 +41,8 @@ func replaceAll(lines []string, old, new string) []string {
 func runEntries(runs []dailyRun) []journal.Entry {
 	var out []journal.Entry
 	for i, r := range runs {
-		id := fmt.Sprintf("%032x", i+1)
+		// The time keeps the IDs of separate runEntries calls apart.
+		id := fmt.Sprintf("%016x%016x", uint64(r.after), i+1)
 		for _, l := range r.lines {
 			e := dnfEntry(fmt.Sprintf("r%d", i), l)
 			e.Fields["_SYSTEMD_INVOCATION_ID"] = id

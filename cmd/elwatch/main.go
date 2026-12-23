@@ -186,7 +186,7 @@ func run(path string, stderr io.Writer) error {
 	defer stop()
 
 	if !resumed {
-		opts = append(opts, agent.WithUnresumedJournal())
+		opts = append(opts, agent.WithUnresumedJournal(reader.Tail()))
 	}
 	logger.Info("elwatch started", "journal_dir", cfg.JournalDir, "features", cfg.Enabled(), "resumed", resumed)
 	a := agent.New(sshParser, collector, unitParser, reader, store, store, notifier, logger, opts...)
