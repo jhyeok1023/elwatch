@@ -456,7 +456,7 @@ func TestResticRunWithoutOutputNotNotified(t *testing.T) {
 	for _, result := range []string{restic.ResultSuccess, "exit-code"} {
 		t.Run(result, func(t *testing.T) {
 			e := resticEnd("e", backupUnit, result, time.Now())
-			h := newResticHarness(t, []journal.Entry{e}, state.Backup{Since: time.Now()})
+			h := newResticHarness(t, []journal.Entry{e}, state.Backup{Since: time.Now()}, WithTickInterval(time.Millisecond))
 			h.run(t, func() bool { return len(h.store.Saved()) == 1 })
 
 			if msgs := h.resticMessages(); len(msgs) != 0 {
@@ -617,7 +617,7 @@ func TestResticOverdueBackupReplayedAfterRestart(t *testing.T) {
 func TestResticSpoofedOutputLogged(t *testing.T) {
 	e := resticOutput("b0", backupUnit, "snapshot deadbeef saved", time.Now())
 	e.Fields["_UID"] = "1000"
-	h := newResticHarness(t, []journal.Entry{e}, state.Backup{Since: time.Now()})
+	h := newResticHarness(t, []journal.Entry{e}, state.Backup{Since: time.Now()}, WithTickInterval(time.Millisecond))
 	h.run(t, func() bool { return len(h.store.Saved()) == 1 })
 
 	if !strings.Contains(h.logs.String(), "possible spoofed restic log") {

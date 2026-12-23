@@ -56,12 +56,18 @@ func runEntries(runs []dailyRun) []journal.Entry {
 	return out
 }
 
-// runAll processes runs to the end and returns the number of messages.
+// runAll processes runs to the end and returns the number of messages. A
+// report that is not notified leaves its cursor to the tick.
 func (h *harness) runAll(t *testing.T, runs []dailyRun) int {
 	t.Helper()
 	h.src.entries = runEntries(runs)
-	want := len(h.store.Saved()) + len(runs)
-	h.run(t, func() bool { return len(h.store.Saved()) == want })
+	h.agent.tickInterval = time.Millisecond
+	before := len(h.store.Saved())
+	last := fmt.Sprintf("fin%d", len(runs)-1)
+	h.run(t, func() bool {
+		saved := h.store.Saved()
+		return len(saved) > before && saved[len(saved)-1] == last
+	})
 	return len(h.notifier.Messages())
 }
 
