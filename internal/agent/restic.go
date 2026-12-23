@@ -307,8 +307,8 @@ func resticFields(r restic.Report) []notify.Field {
 }
 
 // issuesBody joins the issue lines of r, with a marker for the omitted lines
-// between its head and tail. URL credentials are removed because restic
-// errors can quote a repository location.
+// between its head and tail. URLs are redacted because restic errors can quote
+// a repository location.
 func issuesBody(r restic.Report) string {
 	if len(r.Issues) == 0 {
 		return ""
@@ -318,7 +318,7 @@ func issuesBody(r restic.Report) string {
 		lines = append(lines, fmt.Sprintf("… 외 %d줄", r.OmittedIssues))
 	}
 	lines = append(lines, r.TailIssues...)
-	return urlUserinfoRE.ReplaceAllString(strings.Join(lines, "\n"), "://***@")
+	return redactURLs(strings.Join(lines, "\n"))
 }
 
 func formatCounts(c restic.Counts) string {

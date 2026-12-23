@@ -55,11 +55,24 @@ func TestHarmlessReportSendsNothing(t *testing.T) {
 	}
 }
 
-func TestRawUpdateMessageHidesURLCredentials(t *testing.T) {
+func TestRawUpdateMessageRedactsURLs(t *testing.T) {
 	tests := []struct{ name, line, want string }{
-		{"user and password", "Status code: 404 for https://user:pw@repo.example/x (IP: 192.0.2.1)", "Status code: 404 for https://***@repo.example/x (IP: 192.0.2.1)"},
-		{"at sign in password", "https://user:p@w@repo.example/x", "https://***@repo.example/x"},
-		{"no credentials", "https://repo.example/pkg@1/x", "https://repo.example/pkg@1/x"},
+		{"user and password", "Status code: 404 for https://user:pw@repo.example/x (IP: 192.0.2.1)", "Status code: 404 for https://***@repo.example/*** (IP: 192.0.2.1)"},
+		{"at sign in password", "https://user:p@w@repo.example/x", "https://***@repo.example/***"},
+		{"slash in password", "https://user:p/w@repo.example/x", "https://***"},
+		{"digits before slash in password", "https://user:12/w@repo.example/x", "https://***"},
+		{"question mark in password", "https://user:12?w@repo.example/x", "https://***"},
+		{"token in query", "https://repo.example/el10?token=SECRET", "https://repo.example/***"},
+		{"token in query without path", "https://repo.example?token=SECRET", "https://repo.example/***"},
+		{"token in path", "https://repo.example:8443/SECRET/el10/", "https://repo.example:8443/***"},
+		{"token in fragment", "https://repo.example#SECRET", "https://repo.example/***"},
+		{"token as port", "https://repo.example:SECRET/x", "https://***"},
+		{"ipv6 host", "https://user:pw@[2001:db8::1]:8443/x", "https://***@[2001:db8::1]:8443/***"},
+		{"two urls", "http://a.example/x http://u:p@b.example/y", "http://a.example/*** http://***@b.example/***"},
+		{"joined urls", "http://a.example,http://u:p@b.example/y", "http://***"},
+		{"quoted host only", `Get "https://repo.example": dial tcp`, `Get "https://repo.example": dial tcp`},
+		{"root path", "https://repo.example/", "https://repo.example/"},
+		{"no url", "Cannot download repodata/repomd.xml: user@host", "Cannot download repodata/repomd.xml: user@host"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

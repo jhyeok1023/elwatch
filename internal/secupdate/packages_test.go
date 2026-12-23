@@ -166,6 +166,22 @@ func TestParsePackagesUnexpectedFormat(t *testing.T) {
 	}
 }
 
+func TestParsePackagesErrorOmitsRow(t *testing.T) {
+	rows := []string{
+		" a x86_64 1 https://repo.example/x?token=SECRET 5 k",
+		" a x86_64 https://user:SECRET@repo.example/x baseos 5 k",
+		" a https://user:SECRET@repo.example/x 1 baseos 5 k",
+		" Curl error for https://repo.example/x?token=SECRET (IP: 192.0.2.1)",
+		" https://user:SECRET@repo.example/x x86_64 1 baseos 5 k",
+	}
+	for _, row := range rows {
+		_, err := ParsePackages(append(slices.Clone(rocky10Report[:6]), row, "Transaction Summary"))
+		if !errors.Is(err, ErrUnexpectedFormat) || strings.Contains(err.Error(), "SECRET") {
+			t.Errorf("ParsePackages(%q) error = %v, want ErrUnexpectedFormat without the row", row, err)
+		}
+	}
+}
+
 func TestParsePackagesIgnoresSurroundingLines(t *testing.T) {
 	lines := append([]string{"noise before"}, rocky10Report...)
 	lines = append(lines, strings.Repeat("x", 10))

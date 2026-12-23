@@ -25,9 +25,43 @@ const maxRawSSHRunes = 1024
 // maxRawUnitFailureRunes bounds the systemd message copied into an alert.
 const maxRawUnitFailureRunes = 1024
 
-// urlUserinfoRE matches the credentials part of a URL. It is greedy because an
-// unescaped password may itself contain an at sign.
-var urlUserinfoRE = regexp.MustCompile(`://[^/\s]*@`)
+var (
+	// urlRE matches a URL from the end of its scheme up to the next space.
+	urlRE = regexp.MustCompile(`://\S*`)
+	// urlHostRE splits the part of a URL after its scheme into userinfo, host
+	// with an optional port, and the rest. The userinfo is greedy because an
+	// unescaped password may itself contain an at sign.
+	urlHostRE = regexp.MustCompile(`\A([^/?#]*@)?((?:[A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?)(.*)\z`)
+	// urlEndRE matches what may follow a URL without a path or query, such as
+	// a closing quote.
+	urlEndRE = regexp.MustCompile(`\A/?["'<>()\[\],.:;]*\z`)
+)
+
+// redactURLs reduces every URL in s to its scheme and host, because userinfo,
+// path and query may each hold a secret.
+func redactURLs(s string) string {
+	return urlRE.ReplaceAllStringFunc(s, func(u string) string {
+		const hidden = "***"
+		m := urlHostRE.FindStringSubmatch(strings.TrimPrefix(u, "://"))
+		if m == nil {
+			return "://" + hidden
+		}
+		userinfo, host, rest := m[1], m[2], m[3]
+		if userinfo != "" {
+			userinfo = hidden + "@"
+		}
+		switch {
+		case urlEndRE.MatchString(rest):
+			return "://" + userinfo + host + rest
+		// An at sign here may end a password that contains a slash, in which
+		// case host is part of the credentials.
+		case !strings.ContainsAny(rest[:1], "/?#") || strings.Contains(rest, "@"):
+			return "://" + hidden
+		default:
+			return "://" + userinfo + host + "/" + hidden
+		}
+	})
+}
 
 func sshMessage(ev sshlogin.Event) notify.Message {
 	host := ev.Host
@@ -150,14 +184,14 @@ func packageSections(pkgs []secupdate.Package) []notify.Section {
 	return sections
 }
 
-// rawUpdateMessage reports dnf output that could not be parsed. URL credentials
-// are removed because dnf errors can quote a repository's full base URL.
+// rawUpdateMessage reports dnf output that could not be parsed. URLs are
+// redacted because dnf errors can quote a repository's full base URL.
 func rawUpdateMessage(r secupdate.Report) notify.Message {
 	return notify.Message{
 		Title:        "보안 업데이트 알림: 형식 확인 필요",
 		Severity:     notify.SeverityWarning,
 		Fields:       reportFields(r),
-		Body:         urlUserinfoRE.ReplaceAllString(strings.Join(r.Lines, "\n"), "://***@"),
+		Body:         redactURLs(strings.Join(r.Lines, "\n")),
 		Preformatted: true,
 		Time:         r.End,
 	}

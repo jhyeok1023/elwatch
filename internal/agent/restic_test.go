@@ -234,7 +234,7 @@ func TestResticBackupProblems(t *testing.T) {
 			result:    "exit-code",
 			wantTitle: "restic 백업 실패",
 			wantSev:   notify.SeverityCritical,
-			wantBody:  "Fatal: unable to open repository at rest:https://***@backup.example/repo",
+			wantBody:  "Fatal: unable to open repository at rest:https://***@backup.example/***",
 		},
 	}
 	for _, tt := range tests {

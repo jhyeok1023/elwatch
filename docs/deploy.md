@@ -200,7 +200,9 @@ sudo systemctl restart elwatch.service
 
 ### 유닛 실패 알림
 
-systemd 유닛이 실패하면 PID 1이 남기는 journal 엔트리(`MESSAGE_ID=d9b373ed...`, "Failed with result")로 감지한다 (ADR 0011). `init.scope`는 이미 읽고 있으므로 권한, 마운트, SELinux 규칙을 추가하지 않는다. 출처가 PID 1이 아닌 엔트리는 알리지 않고 `possible spoofed unit failure log` 경고만 남긴다.
+systemd 유닛이 실패하면 PID 1이 남기는 journal 엔트리(`MESSAGE_ID=d9b373ed...`, "Failed with result")로 감지한다 (ADR 0011). `init.scope`는 이미 읽고 있으므로 권한, 마운트, SELinux 규칙을 추가하지 않는다. 출처가 PID 1이 아닌 엔트리는 알리지 않는다.
+
+`possible spoofed ...` 경고 로그를 위조 탐지 신호로 쓰지 않는다. 에이전트는 켜진 기능이 쓰는 유닛과 `init.scope`의 엔트리만 읽으므로, 이 경고는 그 유닛 안의 프로세스가 남긴 엔트리의 출처가 예상과 다를 때만 남는다. 일반 유저가 자기 세션에서 `logger`나 `sd_journal_send`로 넣은 엔트리는 읽지 않으므로 알림도 경고도 없다.
 
 알리지 않을 유닛은 설정의 `UnitFailureAlert` 문서에 이름 그대로(완전 일치, 템플릿 인스턴스는 각각) 적는다. 인스턴스 없는 템플릿 이름(`getty@.service`)은 어떤 실패와도 일치하지 않으므로 설정 에러가 된다. 이 문서가 없으면 유닛 실패 알림 자체가 꺼진다.
 
